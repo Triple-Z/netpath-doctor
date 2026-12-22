@@ -93,8 +93,91 @@ func TestSchemeForProbe(t *testing.T) {
 	if got := schemeForProbe(mustTarget(t, "github.com:22")); got != "tcp" {
 		t.Fatalf("schemeForProbe = %q", got)
 	}
+	if got := schemeForProbe(mustTarget(t, "github.com:80")); got != "http" {
+		t.Fatalf("schemeForProbe = %q", got)
+	}
 	if got := schemeForProbe(mustTarget(t, "http://example.com")); got != "http" {
 		t.Fatalf("schemeForProbe = %q", got)
+	}
+}
+
+func TestWantTLSAndHTTP(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		opts      Options
+		wantTLS   bool
+		wantHTTP  bool
+		wantProbe string
+	}{
+		{
+			name: "plain http url runs http without tls",
+			raw:  "http://www.google.com",
+			wantTLS: false, wantHTTP: true, wantProbe: "http://www.google.com/",
+		},
+		{
+			name: "plain http url on custom port",
+			raw:  "http://localhost:3000/health",
+			wantTLS: false, wantHTTP: true, wantProbe: "http://localhost:3000/health",
+		},
+		{
+			name: "http scheme on 443 stays plaintext unless forced",
+			raw:  "http://example.com:443",
+			wantTLS: false, wantHTTP: true, wantProbe: "http://example.com:443/",
+		},
+		{
+			name: "bare host:80 runs plain http",
+			raw:  "www.google.com:80",
+			wantTLS: false, wantHTTP: true, wantProbe: "http://www.google.com/",
+		},
+		{
+			name: "bare host:8080 runs plain http",
+			raw:  "example.com:8080",
+			wantTLS: false, wantHTTP: true, wantProbe: "http://example.com:8080/",
+		},
+		{
+			name: "https url runs tls and http",
+			raw:  "https://api.openai.com/v1/models",
+			wantTLS: true, wantHTTP: true, wantProbe: "https://api.openai.com/v1/models",
+		},
+		{
+			name: "ssh port skips both tls and http",
+			raw:  "github.com:22",
+			wantTLS: false, wantHTTP: false, wantProbe: "http://github.com:22/",
+		},
+		{
+			name: "imaps port runs tls without http",
+			raw:  "imap.gmail.com:993",
+			wantTLS: true, wantHTTP: false, wantProbe: "https://imap.gmail.com:993/",
+		},
+		{
+			name: "force tls on custom port",
+			raw:  "example.com:8080",
+			opts: Options{ForceTLS: true},
+			wantTLS: true, wantHTTP: true, wantProbe: "https://example.com:8080/",
+		},
+		{
+			name: "no-http disables http on plain http url",
+			raw:  "http://www.google.com",
+			opts: Options{NoHTTP: true},
+			wantTLS: false, wantHTTP: false, wantProbe: "http://www.google.com/",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tg := mustTarget(t, tc.raw)
+			gotTLS := wantTLS(tg, &tc.opts)
+			if gotTLS != tc.wantTLS {
+				t.Fatalf("wantTLS(%q) = %v, want %v", tc.raw, gotTLS, tc.wantTLS)
+			}
+			gotHTTP := wantHTTP(tg, gotTLS, &tc.opts)
+			if gotHTTP != tc.wantHTTP {
+				t.Fatalf("wantHTTP(%q) = %v, want %v", tc.raw, gotHTTP, tc.wantHTTP)
+			}
+			if gotURL := probeBaseURL(tg, gotTLS); gotURL != tc.wantProbe {
+				t.Fatalf("probeBaseURL(%q) = %q, want %q", tc.raw, gotURL, tc.wantProbe)
+			}
+		})
 	}
 }
 

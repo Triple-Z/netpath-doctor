@@ -124,7 +124,7 @@ func TestEnvRulesSystemAndEnvProxy(t *testing.T) {
 
 // ----------------------------------------------------------------- dns rules
 
-func TestDNSRulesFakeIP(t *testing.T) {
+func TestDNSRulesFakeIPWhenL7Failed(t *testing.T) {
 	r := baseReport()
 	r.DNS = model.DNSResult{
 		Host:         "example.com",
@@ -136,12 +136,43 @@ func TestDNSRulesFakeIP(t *testing.T) {
 		Hijacked:     true,
 		HijackReason: "system returned a fake-ip",
 	}
+	r.Probes.Banner = model.BannerResult{Attempted: true, Err: "i/o timeout"}
 	fs := dnsRules(r)
 	if severityOf(fs, "DNS_FAKEIP") != model.SevCritical {
-		t.Fatalf("DNS_FAKEIP severity = %q, want critical when hijacked", severityOf(fs, "DNS_FAKEIP"))
+		t.Fatalf("DNS_FAKEIP severity = %q, want critical when L7 failed", severityOf(fs, "DNS_FAKEIP"))
 	}
 	if severityOf(fs, "DNS_HIJACKED") != model.SevCritical {
-		t.Fatal("DNS_HIJACKED must be critical")
+		t.Fatal("DNS_HIJACKED must be critical when L7 failed")
+	}
+}
+
+func TestDNSRulesFakeIPWhenL7Unprobed(t *testing.T) {
+	r := baseReport()
+	r.Target = model.Target{Host: "www.google.com", Port: 80, Scheme: "http"}
+	r.DNS = model.DNSResult{
+		Host:         "www.google.com",
+		SystemIPs:    []string{"198.18.0.114"},
+		ReferenceIPs: []string{"142.251.157.119"},
+		ReferenceVia: "doh:cloudflare-dns.com",
+		FakeIP:       true,
+		FakeIPReason: "198.18.0.0/15",
+		Hijacked:     true,
+		HijackReason: "system returned a fake-ip",
+	}
+	r.Probes.TCP = []model.TCPResult{{Mode: "direct", OK: true, RemoteIP: "198.18.0.114", LocalAgent: true}}
+	fs := dnsRules(r)
+	if severityOf(fs, "DNS_FAKEIP") != model.SevWarn {
+		t.Fatalf("DNS_FAKEIP severity = %q, want warn when L7 was not probed", severityOf(fs, "DNS_FAKEIP"))
+	}
+	if severityOf(fs, "DNS_HIJACKED") != model.SevWarn {
+		t.Fatalf("DNS_HIJACKED severity = %q, want warn when L7 was not probed", severityOf(fs, "DNS_HIJACKED"))
+	}
+	f := codes(fs)["DNS_FAKEIP"]
+	if !strings.Contains(f.Detail, "未执行应用层探测") {
+		t.Fatalf("detail should note L7 was not probed: %q", f.Detail)
+	}
+	if strings.Contains(f.Action, "应用层没有响应") {
+		t.Fatalf("action must not falsely claim L7 had no response: %q", f.Action)
 	}
 }
 

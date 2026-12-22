@@ -430,21 +430,51 @@ func dedupe(in []string) []string {
 	return out
 }
 
-// pathHealthy reports whether the application layer actually came up, which is
-// what separates "fake-ip is working as designed" from "fake-ip broke us".
-func pathHealthy(r *model.Report) bool {
+type l7State int
+
+const (
+	l7Unprobed l7State = iota
+	l7Healthy
+	l7Failed
+)
+
+func classifyL7(r *model.Report) l7State {
 	if r.Probes.Banner.Attempted && r.Probes.Banner.OK {
-		return true
+		return l7Healthy
 	}
 	if r.Probes.TLS.Attempted && r.Probes.TLS.OK {
-		return true
+		return l7Healthy
 	}
 	for _, h := range r.Probes.HTTP {
 		if h.OK {
-			return true
+			return l7Healthy
 		}
 	}
-	return false
+	if r.Probes.WS.Attempted && (r.Probes.WS.OK || r.Probes.WS.Status > 0) {
+		return l7Healthy
+	}
+	if r.Probes.SSE.Attempted && (r.Probes.SSE.OK || r.Probes.SSE.Status > 0) {
+		return l7Healthy
+	}
+
+	for _, t := range r.Probes.TCP {
+		if !t.OK {
+			return l7Failed
+		}
+	}
+	if r.Probes.Banner.Attempted || r.Probes.TLS.Attempted || len(r.Probes.HTTP) > 0 {
+		return l7Failed
+	}
+	if r.Probes.WS.Attempted || r.Probes.SSE.Attempted {
+		return l7Failed
+	}
+	return l7Unprobed
+}
+
+// pathHealthy reports whether the application layer actually came up, which is
+// what separates "fake-ip is working as designed" from "fake-ip broke us".
+func pathHealthy(r *model.Report) bool {
+	return classifyL7(r) == l7Healthy
 }
 
 // ---------------------------------------------------------------- dns rules
@@ -464,19 +494,25 @@ func dnsRules(r *model.Report) []model.Finding {
 	}
 
 	// fake-ip is the *normal* operating mode of a TUN proxy, so it is only a
-	// blocking problem when the application layer actually failed to come up.
-	healthy := pathHealthy(r)
+	// blocking problem when a probe actually ran and failed (never merely
+	// because application-layer probing was skipped/unapplicable).
+	state := classifyL7(r)
 
 	if d.FakeIP {
 		sev := model.SevWarn
 		action := "确认这是有意的 fake-ip TUN 模式；若非预期，请在代理客户端里关闭 TUN / fake-ip"
-		if d.Hijacked && !healthy {
-			sev = model.SevCritical
-			action = "fake-ip 与真实解析不一致，且应用层没有响应：优先怀疑非 HTTP 端口（SSH/数据库）被 TUN 吞掉"
-		}
 		detail := fmt.Sprintf("%s 解析到 %s（%s）", d.Host, strings.Join(d.SystemIPs, ", "), d.FakeIPReason)
-		if healthy {
+		switch state {
+		case l7Healthy:
 			detail += "；但应用层已打通，说明代理确实把这条连接转发到了真实服务器"
+		case l7Failed:
+			if d.Hijacked {
+				sev = model.SevCritical
+				action = "fake-ip 与真实解析不一致，且应用层没有响应：优先怀疑目标不可达，或非 HTTP 端口（SSH/数据库）被 TUN 吞掉"
+			}
+		case l7Unprobed:
+			detail += "；当前未执行应用层探测，真实远端连通性尚未在应用层验证"
+			action = "确认这是有意的 fake-ip TUN 模式；如需验证端到端连通性，请启用对应应用层探针或对比同域名 443 端口"
 		}
 		fs = append(fs, model.Finding{
 			Severity: sev,
@@ -489,12 +525,18 @@ func dnsRules(r *model.Report) []model.Finding {
 	}
 	if d.Hijacked {
 		sev := model.SevWarn
-		if !healthy {
-			sev = model.SevCritical
-		}
 		detail := d.HijackReason
-		if healthy {
+		switch state {
+		case l7Healthy:
 			detail += "；应用层仍然打通，劫持目前没有造成实际故障"
+		case l7Failed:
+			sev = model.SevCritical
+		case l7Unprobed:
+			if d.FakeIP {
+				detail += "；当前未执行应用层探测，尚不能判定该 fake-IP 劫持是否造成阻断"
+			} else {
+				sev = model.SevCritical
+			}
 		}
 		fs = append(fs, model.Finding{
 			Severity: sev,

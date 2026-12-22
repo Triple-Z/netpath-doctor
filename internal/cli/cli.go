@@ -58,6 +58,13 @@ type Options struct {
 // tlsPorts are the ports we assume speak TLS when no scheme is given.
 var tlsPorts = map[int]bool{443: true, 8443: true, 9443: true, 4443: true, 4433: true, 853: true, 993: true, 995: true, 465: true}
 
+// plainHTTPPorts are ports assumed to speak plaintext HTTP when no scheme is given.
+var plainHTTPPorts = map[int]bool{80: true, 8000: true, 8008: true, 8080: true, 8888: true}
+
+// nonHTTPTLSPorts are TLS ports that do not speak HTTP unless an explicit
+// http/https/ws/wss scheme was requested.
+var nonHTTPTLSPorts = map[int]bool{853: true, 993: true, 995: true, 465: true}
+
 // Run is the entry point used by main.
 func Run(args []string, stdout, stderr io.Writer) int {
 	opts, err := parseFlags(args, stderr)
@@ -414,7 +421,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		_ = proxyKey
 	}
 
-	tlsWanted := opts.ForceTLS || (!opts.NoTLS && (tlsPorts[t.Port] || t.Scheme == "https" || t.Scheme == "wss"))
+	tlsWanted := wantTLS(t, opts)
 	if _, ok := probe.IsBannerPort(t.Port); ok && !tlsWanted {
 		rep.Probes.Banner = probe.ReadBanner(ctx, probe.TCPOptions{
 			Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout,
@@ -433,16 +440,18 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		rep.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: fmt.Sprintf("端口 %d 按明文处理（--tls 可强制）", t.Port)}
 	}
 
-	if tlsWanted && !opts.NoHTTP {
-		base := baseURL(t)
+	if wantHTTP(t, tlsWanted, opts) {
+		base := probeBaseURL(t, tlsWanted)
 		rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
 			URL: base, Label: "h1-direct", Mode: "direct", NoHTTP2: true,
-			Timeout: opts.Timeout, Insecure: opts.Insecure,
+			IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
 		}))
-		rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
-			URL: base, Label: "h2-direct", Mode: "direct", ForceH2: true,
-			Timeout: opts.Timeout, Insecure: opts.Insecure,
-		}))
+		if tlsWanted {
+			rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
+				URL: base, Label: "h2-direct", Mode: "direct", ForceH2: true,
+				IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
+			}))
+		}
 		if proxyURL != "" {
 			rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
 				URL: base, Label: "h1-envproxy", Mode: "proxy", Proxy: proxyURL,
@@ -458,7 +467,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		})
 	}
 	if opts.SSE {
-		u, err := url.Parse(baseURL(t))
+		u, err := url.Parse(probeBaseURL(t, tlsWanted))
 		if err != nil {
 			return diagnose.Attribution{}, err
 		}
@@ -556,6 +565,39 @@ func hasInterface(list []model.Interface, name string) bool {
 	return false
 }
 
+func wantTLS(t model.Target, opts *Options) bool {
+	if opts.ForceTLS {
+		return true
+	}
+	if opts.NoTLS {
+		return false
+	}
+	switch strings.ToLower(t.Scheme) {
+	case "http", "ws":
+		return false
+	case "https", "wss":
+		return true
+	}
+	return tlsPorts[t.Port]
+}
+
+func wantHTTP(t model.Target, tlsWanted bool, opts *Options) bool {
+	if opts.NoHTTP {
+		return false
+	}
+	explicitScheme := strings.Contains(t.Raw, "://")
+	if explicitScheme {
+		switch strings.ToLower(t.Scheme) {
+		case "http", "https", "ws", "wss":
+			return true
+		}
+	}
+	if tlsWanted {
+		return !nonHTTPTLSPorts[t.Port]
+	}
+	return plainHTTPPorts[t.Port]
+}
+
 func schemeForProbe(t model.Target) string {
 	switch t.Scheme {
 	case "https", "wss":
@@ -565,6 +607,9 @@ func schemeForProbe(t model.Target) string {
 	default:
 		if tlsPorts[t.Port] {
 			return "https"
+		}
+		if plainHTTPPorts[t.Port] {
+			return "http"
 		}
 		return "tcp"
 	}
@@ -584,6 +629,27 @@ func baseURL(t model.Target) string {
 		path = "/"
 	}
 	return scheme + "://" + netparse.JoinHostPort(t.Host, t.Port) + path
+}
+
+func probeBaseURL(t model.Target, tlsWanted bool) string {
+	scheme := "http"
+	defaultP := 80
+	if tlsWanted {
+		scheme = "https"
+		defaultP = 443
+	}
+	host := t.Host
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	if t.Port != 0 && t.Port != defaultP {
+		host = netparse.JoinHostPort(t.Host, t.Port)
+	}
+	path := t.Path
+	if path == "" {
+		path = "/"
+	}
+	return scheme + "://" + host + path
 }
 
 func dohEndpointFromURL(raw string) (probe.DoHEndpoint, error) {

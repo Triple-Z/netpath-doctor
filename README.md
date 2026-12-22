@@ -14,14 +14,16 @@
 ## 快速开始
 
 ```sh
-go build -o netpath-doctor ./cmd/netpath-doctor
+make build                                  # 输出 bin/netpath-doctor
+make install INSTALL_DIR=~/.local/bin       # 或默认装到 GOBIN / GOPATH/bin
 
-./netpath-doctor api.anthropic.com          # AI API 链路
-./netpath-doctor github.com:22              # 非 HTTP 端口被 fake-ip TUN 吞掉的经典案例
-./netpath-doctor --ws --sse https://api.openai.com/v1
-./netpath-doctor --json api.anthropic.com   # 机器可读
-./netpath-doctor --proc opencode            # 进程模式：列出该进程全部套接字并分类
-./netpath-doctor --pid 20005
+netpath-doctor api.anthropic.com            # AI API 链路
+netpath-doctor http://www.google.com        # 明文 HTTP 链路
+netpath-doctor github.com:22                # 非 HTTP 端口被 fake-ip TUN 吞掉的经典案例
+netpath-doctor --ws --sse https://api.openai.com/v1
+netpath-doctor --json api.anthropic.com     # 机器可读
+netpath-doctor --proc opencode              # 进程模式：列出该进程全部套接字并分类
+netpath-doctor --pid 20005
 ```
 
 ## 特性
