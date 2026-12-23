@@ -376,24 +376,28 @@ type ProcessInfo struct {
 
 // Report is the whole diagnosis.
 type Report struct {
-	Tool        string       `json:"tool"`
-	Version     string       `json:"version"`
-	GeneratedAt time.Time    `json:"generated_at"`
-	Platform    string       `json:"platform"`
-	Mode        string       `json:"mode"` // target | pid | proc
-	Target      Target       `json:"target"`
-	Env         EnvProxy     `json:"env_proxy"`
-	SysProxy    *SystemProxy `json:"system_proxy,omitempty"`
-	DNSConfig   *DNSConfig   `json:"dns_config,omitempty"`
-	Agents      []Agent      `json:"agents,omitempty"`
-	Routes      []Route      `json:"routes,omitempty"`
-	Interfaces  []Interface  `json:"interfaces,omitempty"`
-	Listeners   []Listener   `json:"listeners,omitempty"`
-	DNS         DNSResult    `json:"dns"`
-	Probes      ProbeResults `json:"probes"`
-	IPRules     []IPRule     `json:"ip_rules,omitempty"`
-	Process     *ProcessInfo `json:"process,omitempty"`
-	Findings    []Finding    `json:"findings,omitempty"`
-	Verdict     string       `json:"verdict,omitempty"`
-	DurationMs  float64      `json:"duration_ms"`
+	Tool        string    `json:"tool"`
+	Version     string    `json:"version"`
+	GeneratedAt time.Time `json:"generated_at"`
+	Platform    string    `json:"platform"`
+	Mode        string    `json:"mode"` // target | pid | proc
+	// Lang is the language every natural-language field of this report was
+	// rendered in: "en" or "zh". Machine enums (severity, code, layer, mode,
+	// confidence, kind, …) stay English regardless.
+	Lang       string       `json:"lang"`
+	Target     Target       `json:"target"`
+	Env        EnvProxy     `json:"env_proxy"`
+	SysProxy   *SystemProxy `json:"system_proxy,omitempty"`
+	DNSConfig  *DNSConfig   `json:"dns_config,omitempty"`
+	Agents     []Agent      `json:"agents,omitempty"`
+	Routes     []Route      `json:"routes,omitempty"`
+	Interfaces []Interface  `json:"interfaces,omitempty"`
+	Listeners  []Listener   `json:"listeners,omitempty"`
+	DNS        DNSResult    `json:"dns"`
+	Probes     ProbeResults `json:"probes"`
+	IPRules    []IPRule     `json:"ip_rules,omitempty"`
+	Process    *ProcessInfo `json:"process,omitempty"`
+	Findings   []Finding    `json:"findings,omitempty"`
+	Verdict    string       `json:"verdict,omitempty"`
+	DurationMs float64      `json:"duration_ms"`
 }

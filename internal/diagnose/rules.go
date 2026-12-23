@@ -1,15 +1,19 @@
 // Package diagnose turns a collected Report into actionable findings. Every
 // rule is a pure function of the report, so the whole rule engine is unit
 // testable without touching the network.
+//
+// Every user visible string comes from internal/i18n, keyed by the finding
+// code, so the same rule set renders in English or Chinese without a single
+// hard-coded sentence left behind.
 package diagnose
 
 import (
-	"fmt"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/netparse"
 )
@@ -30,19 +34,68 @@ var tunAgentKinds = map[string]bool{
 	"xray": true, "v2ray": true,
 }
 
+// langOf resolves the output language of a report. An empty Report.Lang means
+// "the caller never decided", which falls back to the built-in default (en).
+func langOf(r *model.Report) i18n.Lang {
+	if r == nil {
+		return i18n.Default
+	}
+	return i18n.OrDefault(i18n.Lang(r.Lang))
+}
+
+// newFinding builds a finding whose title and action come from the catalogue.
+// The caller fills Detail in — some rules format it, others pass a probe error
+// through verbatim.
+func newFinding(lang i18n.Lang, sev model.Severity, code, layer string, vars i18n.Vars) model.Finding {
+	f := model.Finding{
+		Severity: sev,
+		Code:     code,
+		Layer:    layer,
+		Title:    i18n.T(lang, i18n.FindingTitle(code), vars),
+	}
+	if i18n.Has(lang, i18n.FindingAction(code)) {
+		f.Action = i18n.T(lang, i18n.FindingAction(code), vars)
+	}
+	return f
+}
+
+// detail renders the catalogue detail for a code, or "" when the rule passes a
+// raw probe error through instead.
+func detail(lang i18n.Lang, code string, vars i18n.Vars) string {
+	if !i18n.Has(lang, i18n.FindingDetail(code)) {
+		return ""
+	}
+	return i18n.T(lang, i18n.FindingDetail(code), vars)
+}
+
 // AttributeInterface works out which running daemon owns an interface.
 //
 // macOS gives no reliable utun owner, so this combines interface addressing
 // (fake-IP / CGNAT / WireGuard), route shape and the process list.
-func AttributeInterface(iface *model.Interface, route *model.Route, agents []model.Agent, services []string) Attribution {
+func AttributeInterface(lang i18n.Lang, iface *model.Interface, route *model.Route, agents []model.Agent, services []string) Attribution {
+	lang = i18n.OrDefault(lang)
 	if iface == nil {
-		return Attribution{Owner: "未知", Confidence: "low", Basis: "没有网卡信息"}
+		return Attribution{
+			Owner:      i18n.T(lang, i18n.MsgAttrOwnerUnknown),
+			Confidence: "low",
+			Basis:      i18n.T(lang, i18n.MsgAttrBasisNoIface),
+		}
 	}
 	switch iface.Kind {
 	case "loopback":
-		return Attribution{Owner: "内核回环", Kind: "loopback", Confidence: "high", Basis: "lo0"}
+		return Attribution{
+			Owner:      i18n.T(lang, i18n.MsgAttrOwnerLoopback),
+			Kind:       "loopback",
+			Confidence: "high",
+			Basis:      iface.Name,
+		}
 	case "physical", "wireless-adhoc":
-		return Attribution{Owner: "物理网卡", Kind: "physical", Confidence: "high", Basis: iface.Name}
+		return Attribution{
+			Owner:      i18n.T(lang, i18n.MsgAttrOwnerPhysical),
+			Kind:       "physical",
+			Confidence: "high",
+			Basis:      iface.Name,
+		}
 	}
 
 	wantsKind := ""
@@ -58,7 +111,12 @@ func AttributeInterface(iface *model.Interface, route *model.Route, agents []mod
 	}
 
 	if wantsKind == "" {
-		return Attribution{Owner: "未知", Kind: iface.Kind, Confidence: "low", Basis: "无法从地址/名称推断归属"}
+		return Attribution{
+			Owner:      i18n.T(lang, i18n.MsgAttrOwnerUnknown),
+			Kind:       iface.Kind,
+			Confidence: "low",
+			Basis:      i18n.T(lang, i18n.MsgAttrBasisNoInfer),
+		}
 	}
 
 	var candidates []model.Agent
@@ -88,10 +146,10 @@ func AttributeInterface(iface *model.Interface, route *model.Route, agents []mod
 		return agentRank(candidates[i]) < agentRank(candidates[j])
 	})
 
-	basis := basisFor(iface, route, wantsKind, services)
+	basis := basisFor(lang, iface, route, wantsKind, services)
 	if len(candidates) == 0 {
 		return Attribution{
-			Owner:      "未知（未发现匹配的守护进程）",
+			Owner:      i18n.T(lang, i18n.MsgAttrOwnerNoDaemon),
 			Kind:       wantsKind,
 			Confidence: "low",
 			Basis:      basis,
@@ -122,9 +180,9 @@ func agentRank(a model.Agent) int {
 	}
 }
 
-func basisFor(iface *model.Interface, route *model.Route, wants string, services []string) string {
+func basisFor(lang i18n.Lang, iface *model.Interface, route *model.Route, wants string, services []string) string {
 	var parts []string
-	parts = append(parts, fmt.Sprintf("网卡 %s kind=%s", iface.Name, iface.Kind))
+	parts = append(parts, i18n.T(lang, i18n.MsgAttrBasisIface, i18n.Vars{"name": iface.Name, "kind": iface.Kind}))
 	if len(iface.IPv4) > 0 {
 		parts = append(parts, "addr="+strings.Join(iface.IPv4, ","))
 	}
@@ -132,18 +190,18 @@ func basisFor(iface *model.Interface, route *model.Route, wants string, services
 		parts = append(parts, "gateway="+route.Gateway)
 	}
 	if wants == "fakeip-tun" {
-		parts = append(parts, "地址/网关落在 fake-ip 段")
+		parts = append(parts, i18n.T(lang, i18n.MsgAttrBasisFakeIP))
 	}
 	for _, s := range services {
 		lower := strings.ToLower(s)
 		if wants == "tailscale" && strings.Contains(lower, "tailscale") {
-			parts = append(parts, "系统网络服务含 Tailscale")
+			parts = append(parts, i18n.T(lang, i18n.MsgAttrBasisSvcTails))
 		}
 		if wants == "fakeip-tun" && (strings.Contains(lower, "shadowrocket") || strings.Contains(lower, "clash") || strings.Contains(lower, "surge")) {
-			parts = append(parts, "系统网络服务含 "+s)
+			parts = append(parts, i18n.T(lang, i18n.MsgAttrBasisSvcOther, i18n.Vars{"service": s}))
 		}
 	}
-	return strings.Join(parts, "；")
+	return strings.Join(parts, i18n.T(lang, i18n.MsgAttrBasisSep))
 }
 
 func hasCGNATAddr(iface *model.Interface) bool {
@@ -192,6 +250,16 @@ type Input struct {
 	EnableWS       bool
 	EnableSSE      bool
 	TLSExpected    bool
+	// Lang overrides Report.Lang. Empty means "use the report's language".
+	Lang i18n.Lang
+}
+
+// lang resolves the language for one rule-engine invocation.
+func (in Input) lang() i18n.Lang {
+	if in.Lang != "" {
+		return i18n.OrDefault(in.Lang)
+	}
+	return langOf(in.Report)
 }
 
 // RouteTableRow mirrors platform.RouteTableEntry without importing platform
@@ -207,6 +275,7 @@ type RouteTableRow struct {
 // Analyze produces the finding list and the one-line verdict.
 func Analyze(in Input) ([]model.Finding, string) {
 	r := in.Report
+	lang := in.lang()
 	var fs []model.Finding
 
 	fs = append(fs, envRules(r, in)...)
@@ -223,7 +292,7 @@ func Analyze(in Input) ([]model.Finding, string) {
 	fs = append(fs, processRules(r)...)
 
 	sort.SliceStable(fs, func(i, j int) bool { return sevRank(fs[i].Severity) < sevRank(fs[j].Severity) })
-	return fs, verdict(fs, r)
+	return fs, verdict(fs, r, lang)
 }
 
 func sevRank(s model.Severity) int {
@@ -239,7 +308,7 @@ func sevRank(s model.Severity) int {
 	}
 }
 
-func verdict(fs []model.Finding, r *model.Report) string {
+func verdict(fs []model.Finding, r *model.Report, lang i18n.Lang) string {
 	var crit, warn []string
 	for _, f := range fs {
 		switch f.Severity {
@@ -251,39 +320,37 @@ func verdict(fs []model.Finding, r *model.Report) string {
 	}
 	switch {
 	case len(crit) > 0:
-		return fmt.Sprintf("链路存在 %d 个阻断性问题：%s", len(crit), strings.Join(crit, ", "))
+		return i18n.T(lang, i18n.MsgVerdictCrit, i18n.Vars{"n": len(crit), "codes": strings.Join(crit, ", ")})
 	case len(warn) > 0:
-		return fmt.Sprintf("链路可用，但有 %d 个风险点：%s", len(warn), strings.Join(warn, ", "))
+		return i18n.T(lang, i18n.MsgVerdictWarn, i18n.Vars{"n": len(warn), "codes": strings.Join(warn, ", ")})
 	default:
-		return "链路正常，未发现劫持、冲突或阻断"
+		return i18n.T(lang, i18n.MsgVerdictOK)
 	}
 }
 
 // ---------------------------------------------------------------- env rules
 
 func envRules(r *model.Report, in Input) []model.Finding {
+	lang := in.lang()
 	var fs []model.Finding
 	env := r.Env
 
 	if env.Any() {
-		detail := fmt.Sprintf("HTTP_PROXY=%q HTTPS_PROXY=%q ALL_PROXY=%q NO_PROXY=%q（来源变量：%s）",
-			env.HTTPProxy, env.HTTPSProxy, env.AllProxy, env.NoProxy, strings.Join(env.SetKeys, ","))
-		fs = append(fs, model.Finding{
-			Severity: model.SevInfo,
-			Code:     "ENV_PROXY_SET",
-			Layer:    "env",
-			Title:    "环境变量里配置了代理",
-			Detail:   detail,
-			Action:   "确认这个代理端口确实是当前 TUN/系统代理的入口，否则会形成二次代理",
+		f := newFinding(lang, model.SevInfo, "ENV_PROXY_SET", "env", i18n.Vars{
+			"http": env.HTTPProxy, "https": env.HTTPSProxy,
+			"all": env.AllProxy, "noproxy": env.NoProxy,
+			"keys": strings.Join(env.SetKeys, ","),
 		})
+		f.Detail = detail(lang, "ENV_PROXY_SET", i18n.Vars{
+			"http": env.HTTPProxy, "https": env.HTTPSProxy,
+			"all": env.AllProxy, "noproxy": env.NoProxy,
+			"keys": strings.Join(env.SetKeys, ","),
+		})
+		fs = append(fs, f)
 	} else {
-		fs = append(fs, model.Finding{
-			Severity: model.SevOK,
-			Code:     "ENV_PROXY_NONE",
-			Layer:    "env",
-			Title:    "环境变量未设置代理",
-			Detail:   "HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 均未设置，进程将直连目标",
-		})
+		f := newFinding(lang, model.SevOK, "ENV_PROXY_NONE", "env", nil)
+		f.Detail = detail(lang, "ENV_PROXY_NONE", nil)
+		fs = append(fs, f)
 	}
 
 	// Proxy reachability and fake-IP of the proxy endpoint itself.
@@ -295,6 +362,7 @@ func envRules(r *model.Report, in Input) []model.Finding {
 		if host == "" {
 			continue
 		}
+		vars := i18n.Vars{"raw": raw, "host": host, "port": port}
 		if netparse.IsLoopbackHost(host) {
 			if isListening(r, host, port) {
 				continue
@@ -303,59 +371,36 @@ func envRules(r *model.Report, in Input) []model.Finding {
 				// A root-owned listener (Surge / Clash Verge Service Mode) is
 				// invisible to a non-root `lsof`, but the port really is open:
 				// calling that "dead" was the single most common false positive.
-				fs = append(fs, model.Finding{
-					Severity: model.SevInfo,
-					Code:     "ENV_PROXY_ROOT_LISTENER",
-					Layer:    "env",
-					Title:    "环境变量代理端口可达（监听进程非特权不可见）",
-					Detail: fmt.Sprintf("%s 指向 %s:%d：非特权 lsof 看不到监听者，但 TCP 探活成功。监听进程很可能以 root/system 权限运行（Surge / Clash Verge Service Mode 的常见形态）",
-						raw, host, port),
-					Action: "无需处理；想看到监听进程请用 sudo 重跑，或用 --pid/--proc 直接检查代理进程",
-				})
+				f := newFinding(lang, model.SevInfo, "ENV_PROXY_ROOT_LISTENER", "env", vars)
+				f.Detail = detail(lang, "ENV_PROXY_ROOT_LISTENER", vars)
+				fs = append(fs, f)
 				continue
 			}
-			fs = append(fs, model.Finding{
-				Severity: model.SevCritical,
-				Code:     "ENV_PROXY_DEAD",
-				Layer:    "env",
-				Title:    "环境变量代理端口不可用",
-				Detail: fmt.Sprintf("%s 指向 %s:%d，该端口既没有可见监听者，TCP 探活也被拒绝/超时（可能是代理进程已退出，或被 Fake-IP TUN 吞掉）",
-					raw, host, port),
-				Action: "重启代理客户端，或从环境变量里移除该代理",
-			})
+			f := newFinding(lang, model.SevCritical, "ENV_PROXY_DEAD", "env", vars)
+			f.Detail = detail(lang, "ENV_PROXY_DEAD", vars)
+			fs = append(fs, f)
 		} else if netparse.IsFakeIPString(host) {
-			fs = append(fs, model.Finding{
-				Severity: model.SevCritical,
-				Code:     "ENV_PROXY_FAKEIP",
-				Layer:    "env",
-				Title:    "环境变量代理地址本身是 fake-IP",
-				Detail:   fmt.Sprintf("%s 的主机部分是 %s，属于 fake-IP 段，连它都会先被 TUN 接管", raw, host),
-				Action:   "把代理地址改成 127.0.0.1:<端口> 或真实 IP",
-			})
+			f := newFinding(lang, model.SevCritical, "ENV_PROXY_FAKEIP", "env", vars)
+			f.Detail = detail(lang, "ENV_PROXY_FAKEIP", vars)
+			fs = append(fs, f)
 		}
 	}
 
 	if env.Any() && !netparse.NoProxyMatches(env.NoProxy, "localhost") {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "ENV_PROXY_NO_LOCALHOST_BYPASS",
-			Layer:    "env",
-			Title:    "NO_PROXY 未覆盖 localhost",
-			Detail:   fmt.Sprintf("NO_PROXY=%q 不包含 localhost/127.0.0.1，本机服务（MCP server、本地模型、IDE 守护进程）会被送进代理", env.NoProxy),
-			Action:   "在 NO_PROXY 里加上 127.0.0.1,localhost,::1",
-		})
+		vars := i18n.Vars{"noproxy": env.NoProxy}
+		f := newFinding(lang, model.SevWarn, "ENV_PROXY_NO_LOCALHOST_BYPASS", "env", vars)
+		f.Detail = detail(lang, "ENV_PROXY_NO_LOCALHOST_BYPASS", vars)
+		fs = append(fs, f)
 	}
 
 	if r.SysProxy != nil && r.SysProxy.Any() && env.Any() {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "ENV_AND_SYSTEM_PROXY",
-			Layer:    "env",
-			Title:    "系统代理与环境变量代理同时生效",
-			Detail: fmt.Sprintf("系统代理 HTTP=%s HTTPS=%s SOCKS=%s；环境变量 %s。两条链路可能指向不同出口，产生双跳或回环",
-				r.SysProxy.HTTPAddr, r.SysProxy.HTTPSAddr, r.SysProxy.SOCKSAddr, strings.Join(env.SetKeys, ",")),
-			Action: "只保留一条代理链路",
-		})
+		vars := i18n.Vars{
+			"http": r.SysProxy.HTTPAddr, "https": r.SysProxy.HTTPSAddr,
+			"socks": r.SysProxy.SOCKSAddr, "keys": strings.Join(env.SetKeys, ","),
+		}
+		f := newFinding(lang, model.SevWarn, "ENV_AND_SYSTEM_PROXY", "env", vars)
+		f.Detail = detail(lang, "ENV_AND_SYSTEM_PROXY", vars)
+		fs = append(fs, f)
 	}
 	return fs
 }
@@ -381,13 +426,14 @@ func isListening(r *model.Report, host string, port int) bool {
 // -------------------------------------------------------------- agent rules
 
 func agentRules(r *model.Report, in Input) []model.Finding {
+	lang := in.lang()
 	var fs []model.Finding
 	if len(r.Agents) == 0 {
 		return fs
 	}
 	kinds := map[string][]string{}
 	for _, a := range r.Agents {
-		kinds[a.Kind] = append(kinds[a.Kind], fmt.Sprintf("%s(pid %d)", a.Name, a.PID))
+		kinds[a.Kind] = append(kinds[a.Kind], a.Name+" (pid "+strconv.Itoa(a.PID)+")")
 	}
 	var names []string
 	for k := range kinds {
@@ -398,42 +444,36 @@ func agentRules(r *model.Report, in Input) []model.Finding {
 	for _, k := range names {
 		parts = append(parts, k+": "+strings.Join(dedupe(kinds[k]), ", "))
 	}
-	fs = append(fs, model.Finding{
-		Severity: model.SevInfo,
-		Code:     "AGENTS_RUNNING",
-		Layer:    "agents",
-		Title:    "本机运行中的网络接管类进程",
-		Detail:   strings.Join(parts, "；"),
-	})
+	sep := i18n.T(lang, i18n.MsgListSep)
+	f := newFinding(lang, model.SevInfo, "AGENTS_RUNNING", "agents", i18n.Vars{"agents": strings.Join(parts, sep)})
+	f.Detail = detail(lang, "AGENTS_RUNNING", i18n.Vars{"agents": strings.Join(parts, sep)})
+	fs = append(fs, f)
 
 	if len(kinds) > 1 {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "MULTI_AGENT",
-			Layer:    "agents",
-			Title:    "多个网络代理/VPN 同时在线",
-			Detail:   fmt.Sprintf("检测到 %d 类接管进程（%s）。多张 TUN 同时持有默认路由时，后安装的会静默抢走流量，且非 HTTP 端口最容易被吞", len(kinds), strings.Join(names, ", ")),
-			Action:   "排障时先只保留一个代理，逐一验证",
-		})
+		vars := i18n.Vars{"n": len(kinds), "kinds": strings.Join(names, ", ")}
+		f := newFinding(lang, model.SevWarn, "MULTI_AGENT", "agents", vars)
+		f.Detail = detail(lang, "MULTI_AGENT", vars)
+		fs = append(fs, f)
 	}
 
 	if in.Attribution.Owner != "" && in.Attribution.Confidence != "low" && in.Attribution.Kind != "physical" && in.Attribution.Kind != "loopback" {
-		fs = append(fs, model.Finding{
-			Severity: model.SevInfo,
-			Code:     "EGRESS_OWNER",
-			Layer:    "route",
-			Title:    "出口网卡归属",
-			Detail:   fmt.Sprintf("%s 归属 %s（pid %d，置信度 %s；依据：%s）", egressName(r), in.Attribution.Owner, in.Attribution.PID, in.Attribution.Confidence, in.Attribution.Basis),
-		})
+		vars := i18n.Vars{
+			"iface": egressName(r, lang), "owner": in.Attribution.Owner,
+			"pid": in.Attribution.PID, "confidence": in.Attribution.Confidence,
+			"basis": in.Attribution.Basis,
+		}
+		f := newFinding(lang, model.SevInfo, "EGRESS_OWNER", "route", vars)
+		f.Detail = detail(lang, "EGRESS_OWNER", vars)
+		fs = append(fs, f)
 	}
 	return fs
 }
 
-func egressName(r *model.Report) string {
+func egressName(r *model.Report, lang i18n.Lang) string {
 	if len(r.Routes) > 0 && r.Routes[0].Interface != "" {
 		return r.Routes[0].Interface
 	}
-	return "出口网卡"
+	return i18n.T(lang, i18n.MsgEgressDefault)
 }
 
 func dedupe(in []string) []string {
@@ -498,16 +538,13 @@ func pathHealthy(r *model.Report) bool {
 // ---------------------------------------------------------------- dns rules
 
 func dnsRules(r *model.Report) []model.Finding {
+	lang := langOf(r)
 	var fs []model.Finding
 	d := r.DNS
 	if d.Skipped {
-		fs = append(fs, model.Finding{
-			Severity: model.SevInfo,
-			Code:     "DNS_SKIPPED",
-			Layer:    "dns",
-			Title:    "目标已是 IP，无需解析",
-			Detail:   d.SkippedReason,
-		})
+		f := newFinding(lang, model.SevInfo, "DNS_SKIPPED", "dns", nil)
+		f.Detail = d.SkippedReason
+		fs = append(fs, f)
 		return fs
 	}
 
@@ -518,62 +555,55 @@ func dnsRules(r *model.Report) []model.Finding {
 
 	if d.FakeIP {
 		sev := model.SevWarn
-		action := "确认这是有意的 fake-ip TUN 模式；若非预期，请在代理客户端里关闭 TUN / fake-ip"
-		detail := fmt.Sprintf("%s 解析到 %s（%s）", d.Host, strings.Join(d.SystemIPs, ", "), d.FakeIPReason)
+		actionID := i18n.FindingAction("DNS_FAKEIP")
+		det := i18n.T(lang, i18n.FindingDetail("DNS_FAKEIP"), i18n.Vars{
+			"host": d.Host, "ips": strings.Join(d.SystemIPs, ", "), "reason": d.FakeIPReason,
+		})
 		switch state {
 		case l7Healthy:
-			detail += "；但应用层已打通，说明代理确实把这条连接转发到了真实服务器"
+			det += i18n.T(lang, i18n.MsgDNSFakeIPHealthy)
 		case l7Failed:
 			if d.Hijacked {
 				sev = model.SevCritical
-				action = "fake-ip 与真实解析不一致，且应用层没有响应：优先怀疑目标不可达，或非 HTTP 端口（SSH/数据库）被 TUN 吞掉"
+				actionID = i18n.MsgDNSFakeIPActCrit
 			}
 		case l7Unprobed:
-			detail += "；当前未执行应用层探测，真实远端连通性尚未在应用层验证"
-			action = "确认这是有意的 fake-ip TUN 模式；如需验证端到端连通性，请启用对应应用层探针或对比同域名 443 端口"
+			det += i18n.T(lang, i18n.MsgDNSFakeIPUnprobed)
+			actionID = i18n.MsgDNSFakeIPActUnpr
 		}
-		fs = append(fs, model.Finding{
+		f := model.Finding{
 			Severity: sev,
 			Code:     "DNS_FAKEIP",
 			Layer:    "dns",
-			Title:    "DNS 返回 fake-IP",
-			Detail:   detail,
-			Action:   action,
-		})
+			Title:    i18n.T(lang, i18n.FindingTitle("DNS_FAKEIP")),
+			Detail:   det,
+			Action:   i18n.T(lang, actionID),
+		}
+		fs = append(fs, f)
 	}
 	if d.Hijacked {
 		sev := model.SevWarn
-		detail := d.HijackReason
+		det := d.HijackReason
 		switch state {
 		case l7Healthy:
-			detail += "；应用层仍然打通，劫持目前没有造成实际故障"
+			det += i18n.T(lang, i18n.MsgDNSHijackHealthy)
 		case l7Failed:
 			sev = model.SevCritical
 		case l7Unprobed:
 			if d.FakeIP {
-				detail += "；当前未执行应用层探测，尚不能判定该 fake-IP 劫持是否造成阻断"
+				det += i18n.T(lang, i18n.MsgDNSHijackUnprobed)
 			} else {
 				sev = model.SevCritical
 			}
 		}
-		fs = append(fs, model.Finding{
-			Severity: sev,
-			Code:     "DNS_HIJACKED",
-			Layer:    "dns",
-			Title:    "DNS 解析被劫持",
-			Detail:   detail,
-			Action:   "对比 DoH 参考答案；若仅系统解析是 fake-IP，则劫持发生在本地代理而非网络",
-		})
+		f := newFinding(lang, sev, "DNS_HIJACKED", "dns", nil)
+		f.Detail = det
+		fs = append(fs, f)
 	}
 	if len(d.ReferenceIPs) == 0 && !d.Skipped {
-		fs = append(fs, model.Finding{
-			Severity: model.SevInfo,
-			Code:     "DNS_NO_REFERENCE",
-			Layer:    "dns",
-			Title:    "未能取得 DoH 参考答案",
-			Detail:   "所有 DoH 端点都失败，无法判定解析是否被污染（可能是本机封锁了 1.1.1.1/8.8.8.8:443，或网络需要代理才能出网）",
-			Action:   "可加 --no-doh 关闭，或用 --doh 指定可达的 DoH 端点",
-		})
+		f := newFinding(lang, model.SevInfo, "DNS_NO_REFERENCE", "dns", nil)
+		f.Detail = detail(lang, "DNS_NO_REFERENCE", nil)
+		fs = append(fs, f)
 	}
 
 	// The raw UDP path tells us whether the hijack is in the resolver config or
@@ -589,14 +619,10 @@ func dnsRules(r *model.Report) []model.Finding {
 		}
 	}
 	if udpTotal > 0 && udpFake == udpTotal && !d.FakeIP {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "DNS_UDP_INTERCEPTED",
-			Layer:    "dns",
-			Title:    "直连公共 DNS 的 UDP 53 也被改写",
-			Detail:   fmt.Sprintf("对 %d 个上游 nameserver 直接发 UDP 53 查询，全部返回 fake-IP，说明劫持发生在网络层（TUN 透明拦截），而不是 resolver 配置", udpTotal),
-			Action:   "这是透明代理的正常表现；但意味着任何绕过 TUN 的工具都会拿到错误地址",
-		})
+		vars := i18n.Vars{"n": udpTotal}
+		f := newFinding(lang, model.SevWarn, "DNS_UDP_INTERCEPTED", "dns", vars)
+		f.Detail = detail(lang, "DNS_UDP_INTERCEPTED", vars)
+		fs = append(fs, f)
 	}
 
 	// A fake-IPv4 answer next to a real public IPv6 answer is the classic
@@ -619,15 +645,14 @@ func dnsRules(r *model.Report) []model.Finding {
 		}
 	}
 	if len(fakeV4) > 0 && len(realV6) > 0 {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "DNS_DUALSTACK_SPLIT",
-			Layer:    "dns",
-			Title:    "DNS 同时返回 fake-IPv4 与真实公网 IPv6",
-			Detail: fmt.Sprintf("%s 的 A 记录是 fake-IP %s，而 AAAA 记录是真实公网地址 %s。优先 IPv6 的客户端会绕过代理 TUN 直连，典型表现是超时、被阻断或出口 IP 与预期不符",
-				d.Host, strings.Join(fakeV4, ", "), strings.Join(realV6, ", ")),
-			Action: "在代理客户端里开启 IPv6 接管 / IPv6 fake-ip 段，或为该域名配置固定规则；否则为客户端关闭 IPv6 优先",
-		})
+		vars := i18n.Vars{
+			"host": d.Host,
+			"fake": strings.Join(fakeV4, ", "),
+			"real": strings.Join(realV6, ", "),
+		}
+		f := newFinding(lang, model.SevWarn, "DNS_DUALSTACK_SPLIT", "dns", vars)
+		f.Detail = detail(lang, "DNS_DUALSTACK_SPLIT", vars)
+		fs = append(fs, f)
 	}
 	return fs
 }
@@ -635,19 +660,16 @@ func dnsRules(r *model.Report) []model.Finding {
 // -------------------------------------------------------------- route rules
 
 func routeRules(r *model.Report, in Input) []model.Finding {
+	lang := in.lang()
 	var fs []model.Finding
 	if len(r.Routes) == 0 {
 		return fs
 	}
 	rt := r.Routes[0]
 	if rt.Err != "" {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "ROUTE_QUERY_FAILED",
-			Layer:    "route",
-			Title:    "路由查询失败",
-			Detail:   rt.Err,
-		})
+		f := newFinding(lang, model.SevWarn, "ROUTE_QUERY_FAILED", "route", nil)
+		f.Detail = rt.Err
+		fs = append(fs, f)
 		return fs
 	}
 
@@ -675,25 +697,20 @@ func routeRules(r *model.Report, in Input) []model.Finding {
 		if rt.Mask != "" && netparse.PrefixLen(rt.Mask) >= 0 {
 			hit += "/" + maskToPrefix(rt.Mask)
 		}
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "ROUTE_CATCHALL_TUN",
-			Layer:    "route",
-			Title:    "存在全流量接管路由",
-			Detail: fmt.Sprintf("路由表里有 %d 条聚合路由（最短 /%d）把公网地址空间指向隧道设备 %s——代理客户端用这种方式抢走默认路由。目标 %s 当前命中 %s，出接口 %s",
-				len(catchAll), maxPrefix, strings.Join(names, ","), rt.Queried, hit, rt.Interface),
-			Action: "若只想让浏览器走代理，请在代理客户端里改用规则模式而不是 TUN 全局接管",
-		})
+		vars := i18n.Vars{
+			"n": len(catchAll), "prefix": maxPrefix, "ifaces": strings.Join(names, ","),
+			"queried": rt.Queried, "hit": hit, "iface": rt.Interface,
+		}
+		f := newFinding(lang, model.SevWarn, "ROUTE_CATCHALL_TUN", "route", vars)
+		f.Detail = detail(lang, "ROUTE_CATCHALL_TUN", vars)
+		fs = append(fs, f)
 	}
 
 	if netparse.IsFakeIPString(rt.Gateway) {
-		fs = append(fs, model.Finding{
-			Severity: model.SevInfo,
-			Code:     "ROUTE_GATEWAY_FAKEIP",
-			Layer:    "route",
-			Title:    "下一跳网关是 fake-IP 地址",
-			Detail:   fmt.Sprintf("route get %s 的网关是 %s（fake-IP 段），这是 TUN 设备的典型形态", rt.Queried, rt.Gateway),
-		})
+		vars := i18n.Vars{"queried": rt.Queried, "gateway": rt.Gateway}
+		f := newFinding(lang, model.SevInfo, "ROUTE_GATEWAY_FAKEIP", "route", vars)
+		f.Detail = detail(lang, "ROUTE_GATEWAY_FAKEIP", vars)
+		fs = append(fs, f)
 	}
 	return fs
 }
@@ -724,6 +741,7 @@ func policyRules(r *model.Report) []model.Finding {
 	if len(r.IPRules) == 0 {
 		return nil
 	}
+	lang := langOf(r)
 	var custom []model.IPRule
 	for _, rule := range r.IPRules {
 		if stockIPRule(rule) {
@@ -736,7 +754,7 @@ func policyRules(r *model.Report) []model.Finding {
 	}
 	parts := make([]string, 0, len(custom))
 	for _, rule := range custom {
-		desc := fmt.Sprintf("%d: from %s", rule.Priority, orAll(rule.From))
+		desc := strconv.Itoa(rule.Priority) + ": from " + orAll(rule.From)
 		if rule.To != "" {
 			desc += " to " + rule.To
 		}
@@ -748,15 +766,10 @@ func policyRules(r *model.Report) []model.Finding {
 		}
 		parts = append(parts, desc)
 	}
-	return []model.Finding{{
-		Severity: model.SevInfo,
-		Code:     "POLICY_ROUTING",
-		Layer:    "route",
-		Title:    "检测到非默认策略路由（ip rule）",
-		Detail: fmt.Sprintf("%d 条非默认 ip rule：%s。Tailscale（table 52）与 Clash/mihomo（fwmark → TUN 表）都用策略路由把流量导进各自的表",
-			len(custom), strings.Join(parts, "；")),
-		Action: "排障时先确认每张表属于哪个客户端；两条策略路由叠加时，后生效的会静默抢走流量",
-	}}
+	vars := i18n.Vars{"n": len(custom), "rules": strings.Join(parts, i18n.T(lang, i18n.MsgListSep))}
+	f := newFinding(lang, model.SevInfo, "POLICY_ROUTING", "route", vars)
+	f.Detail = detail(lang, "POLICY_ROUTING", vars)
+	return []model.Finding{f}
 }
 
 func orAll(s string) string {
@@ -786,15 +799,14 @@ func portRules(r *model.Report) []model.Finding {
 	if httpLikePorts[port] {
 		return nil
 	}
-	return []model.Finding{{
-		Severity: model.SevWarn,
-		Code:     "PORT_NONHTTP_ON_TUN",
-		Layer:    "route",
-		Title:    "非 HTTP 端口正经过 fake-IP TUN",
-		Detail: fmt.Sprintf("目标端口 %d 不是 HTTP/HTTPS 常用端口，而 %s 的流量已经被 %s 接管（%s 是 fake-IP）。绝大多数代理客户端只对 80/443 做完整的转发与规则匹配，其它端口可能被本地应答后直接丢弃",
-			port, r.Target.Host, rt.Interface, r.DNS.SystemIPs),
-		Action: "用 `--port 443` 对比同一域名的 HTTPS：若 443 正常而该端口卡住，就是 TUN 吞端口；为该端口加 DIRECT 规则即可绕过",
-	}}
+	lang := langOf(r)
+	vars := i18n.Vars{
+		"port": port, "host": r.Target.Host, "iface": rt.Interface,
+		"ips": strings.Join(r.DNS.SystemIPs, ", "),
+	}
+	f := newFinding(lang, model.SevWarn, "PORT_NONHTTP_ON_TUN", "route", vars)
+	f.Detail = detail(lang, "PORT_NONHTTP_ON_TUN", vars)
+	return []model.Finding{f}
 }
 
 // ---------------------------------------------------------------- tcp rules
@@ -832,51 +844,44 @@ func envProxyPathOK(r *model.Report) bool {
 }
 
 func tcpRules(r *model.Report, in Input) []model.Finding {
+	lang := in.lang()
 	var fs []model.Finding
 	proxyOK := envProxyPathOK(r)
 	for _, t := range r.Probes.TCP {
 		if !t.OK {
 			if t.Mode == "direct" && proxyOK {
-				fs = append(fs, model.Finding{
-					Severity: model.SevInfo,
-					Code:     "TCP_DIRECT_BLOCKED_PROXY_OK",
-					Layer:    "tcp",
-					Title:    "直连 TCP 被阻断（预期内：经环境变量代理出网）",
-					Detail: fmt.Sprintf("直连 %s:%d 失败：%s；但经环境变量代理的链路（TCP 隧道 + TLS/HTTP）已经打通，这是纯代理出网环境的正常形态",
-						r.Target.Host, r.Target.Port, t.Err),
-					Action: "无需处理；若确实需要直连，请检查代理客户端的 DIRECT 规则与本机防火墙",
-				})
+				vars := i18n.Vars{"host": r.Target.Host, "port": r.Target.Port, "err": t.Err}
+				f := newFinding(lang, model.SevInfo, "TCP_DIRECT_BLOCKED_PROXY_OK", "tcp", vars)
+				f.Detail = detail(lang, "TCP_DIRECT_BLOCKED_PROXY_OK", vars)
+				fs = append(fs, f)
 				continue
 			}
-			fs = append(fs, model.Finding{
-				Severity: model.SevCritical,
-				Code:     "TCP_FAIL",
-				Layer:    "tcp",
-				Title:    fmt.Sprintf("TCP 握手失败（%s）", t.Mode),
-				Detail:   fmt.Sprintf("连接 %s:%d 失败：%s", r.Target.Host, r.Target.Port, t.Err),
-				Action:   "确认目标端口、代理规则与防火墙策略",
-			})
+			vars := i18n.Vars{
+				"mode": t.Mode, "host": r.Target.Host, "port": r.Target.Port, "err": t.Err,
+			}
+			f := newFinding(lang, model.SevCritical, "TCP_FAIL", "tcp", vars)
+			f.Detail = detail(lang, "TCP_FAIL", vars)
+			fs = append(fs, f)
 			continue
 		}
 		if t.LocalAgent {
-			fs = append(fs, model.Finding{
-				Severity: model.SevWarn,
-				Code:     "TCP_ANSWERED_LOCALLY",
-				Layer:    "tcp",
-				Title:    "TCP 握手由本地 TUN/代理应答",
-				Detail: fmt.Sprintf("目标地址 %s 是 fake-IP，%s 握手的 SYN 由本机 utun/代理直接应答（%.1fms），真实远端是否可达尚未验证",
-					t.RemoteIP, t.Mode, t.DurationMs),
-				Action: "TCP 成功不代表链路通；必须继续看应用层（banner / TLS / HTTP）",
-			})
+			vars := i18n.Vars{
+				"ip": t.RemoteIP, "mode": t.Mode,
+				"ms": strconv.FormatFloat(t.DurationMs, 'f', 1, 64),
+			}
+			f := newFinding(lang, model.SevWarn, "TCP_ANSWERED_LOCALLY", "tcp", vars)
+			f.Detail = detail(lang, "TCP_ANSWERED_LOCALLY", vars)
+			fs = append(fs, f)
 		}
 		if t.Mode == "proxy" {
-			fs = append(fs, model.Finding{
-				Severity: model.SevInfo,
-				Code:     "TCP_VIA_ENV_PROXY",
-				Layer:    "tcp",
-				Title:    "经环境变量代理建连成功",
-				Detail:   fmt.Sprintf("通过 %s (%s) 建立到 %s:%d 的隧道，耗时 %.1fms", t.ViaProxy, t.ProxyKind, r.Target.Host, r.Target.Port, t.DurationMs),
-			})
+			vars := i18n.Vars{
+				"proxy": t.ViaProxy, "kind": t.ProxyKind,
+				"host": r.Target.Host, "port": r.Target.Port,
+				"ms": strconv.FormatFloat(t.DurationMs, 'f', 1, 64),
+			}
+			f := newFinding(lang, model.SevInfo, "TCP_VIA_ENV_PROXY", "tcp", vars)
+			f.Detail = detail(lang, "TCP_VIA_ENV_PROXY", vars)
+			fs = append(fs, f)
 		}
 	}
 	return fs
@@ -885,47 +890,36 @@ func tcpRules(r *model.Report, in Input) []model.Finding {
 // ------------------------------------------------------------- banner rules
 
 func bannerRules(r *model.Report) []model.Finding {
+	lang := langOf(r)
 	b := r.Probes.Banner
 	if !b.Attempted {
 		if b.SkippedReason != "" {
-			return []model.Finding{{
-				Severity: model.SevInfo,
-				Code:     "L7_BANNER_SKIPPED",
-				Layer:    "l7",
-				Title:    "跳过应用层首包读取",
-				Detail:   b.SkippedReason,
-			}}
+			f := newFinding(lang, model.SevInfo, "L7_BANNER_SKIPPED", "l7", nil)
+			f.Detail = b.SkippedReason
+			return []model.Finding{f}
 		}
 		return nil
 	}
 	port := r.Target.Port
 	if b.OK {
-		return []model.Finding{{
-			Severity: model.SevOK,
-			Code:     "L7_BANNER_OK",
-			Layer:    "l7",
-			Title:    "应用层有响应",
-			Detail:   fmt.Sprintf("端口 %d 返回 %d 字节：%q", port, b.Bytes, b.Preview),
-		}}
+		vars := i18n.Vars{"port": port, "bytes": b.Bytes, "preview": strconv.Quote(b.Preview)}
+		f := newFinding(lang, model.SevOK, "L7_BANNER_OK", "l7", vars)
+		f.Detail = detail(lang, "L7_BANNER_OK", vars)
+		return []model.Finding{f}
 	}
 	if isTimeoutErr(b.Err) {
-		return []model.Finding{{
-			Severity: model.SevCritical,
-			Code:     "L7_SWALLOWED",
-			Layer:    "l7",
-			Title:    "TCP 建立后应用层无响应（连接被吞）",
-			Detail: fmt.Sprintf("端口 %d 握手成功但 %.0fms 内没有任何应用层数据：%s。这是 Fake-IP TUN / 本地代理接管非 HTTP 端口的典型症状——代理只做了 TCP 应答，没有把流量真正转发出去",
-				port, b.DurationMs, b.Err),
-			Action: "在代理客户端里把该端口/该域名加入 DIRECT 规则，或改用不接管 TUN 的模式；也可用 --port 443 对比同域名的 HTTPS 是否正常",
-		}}
+		vars := i18n.Vars{
+			"port": port, "err": b.Err,
+			"ms": strconv.FormatFloat(b.DurationMs, 'f', 0, 64),
+		}
+		f := newFinding(lang, model.SevCritical, "L7_SWALLOWED", "l7", vars)
+		f.Detail = detail(lang, "L7_SWALLOWED", vars)
+		return []model.Finding{f}
 	}
-	return []model.Finding{{
-		Severity: model.SevCritical,
-		Code:     "L7_BANNER_FAIL",
-		Layer:    "l7",
-		Title:    "应用层读取失败",
-		Detail:   fmt.Sprintf("端口 %d：%s", port, b.Err),
-	}}
+	vars := i18n.Vars{"port": port, "err": b.Err}
+	f := newFinding(lang, model.SevCritical, "L7_BANNER_FAIL", "l7", vars)
+	f.Detail = detail(lang, "L7_BANNER_FAIL", vars)
+	return []model.Finding{f}
 }
 
 func isTimeoutErr(s string) bool {
@@ -936,6 +930,7 @@ func isTimeoutErr(s string) bool {
 // ---------------------------------------------------------------- tls rules
 
 func tlsRules(r *model.Report, in Input) []model.Finding {
+	lang := in.lang()
 	var fs []model.Finding
 	t := r.Probes.TLS
 	viaProxy := r.Probes.TLSViaProxy
@@ -944,158 +939,112 @@ func tlsRules(r *model.Report, in Input) []model.Finding {
 	// proxy-only environment still shows the remote certificate / MITM state.
 	if viaProxy != nil && viaProxy.Attempted {
 		if viaProxy.OK {
-			fs = append(fs, tlsOutcomeFindings(*viaProxy, "TLS_VIA_PROXY_", "经环境变量代理 ")...)
+			fs = append(fs, tlsOutcomeFindings(lang, *viaProxy, "TLS_VIA_PROXY_")...)
 		} else {
-			fs = append(fs, model.Finding{
-				Severity: model.SevWarn,
-				Code:     "TLS_VIA_PROXY_FAIL",
-				Layer:    "tls",
-				Title:    "经环境变量代理的 TLS 握手失败",
-				Detail:   viaProxy.Err,
-				Action:   "代理隧道已建立但握手失败：检查代理是否对该域名做了 MITM/拦截规则，或目标本身不可达",
-			})
+			f := newFinding(lang, model.SevWarn, "TLS_VIA_PROXY_FAIL", "tls", nil)
+			f.Detail = viaProxy.Err
+			fs = append(fs, f)
 		}
 	}
 
 	if !t.Attempted {
 		if t.SkippedReason != "" {
-			fs = append(fs, model.Finding{
-				Severity: model.SevInfo,
-				Code:     "TLS_SKIPPED",
-				Layer:    "tls",
-				Title:    "跳过 TLS 探测",
-				Detail:   t.SkippedReason,
-			})
+			f := newFinding(lang, model.SevInfo, "TLS_SKIPPED", "tls", nil)
+			f.Detail = t.SkippedReason
+			fs = append(fs, f)
 		}
 		return fs
 	}
 	if !t.OK {
 		if envProxyPathOK(r) {
-			fs = append(fs, model.Finding{
-				Severity: model.SevInfo,
-				Code:     "TLS_DIRECT_BLOCKED_PROXY_OK",
-				Layer:    "tls",
-				Title:    "直连 TLS 握手失败（预期内：经环境变量代理出网）",
-				Detail:   fmt.Sprintf("直连握手失败：%s；经环境变量代理的链路已打通，证书/MITM 状态请看 TLS_VIA_PROXY_* 项", t.Err),
-			})
+			vars := i18n.Vars{"err": t.Err}
+			f := newFinding(lang, model.SevInfo, "TLS_DIRECT_BLOCKED_PROXY_OK", "tls", vars)
+			f.Detail = detail(lang, "TLS_DIRECT_BLOCKED_PROXY_OK", vars)
+			fs = append(fs, f)
 			return fs
 		}
-		fs = append(fs, model.Finding{
-			Severity: model.SevCritical,
-			Code:     "TLS_FAIL",
-			Layer:    "tls",
-			Title:    "TLS 握手失败",
-			Detail:   t.Err,
-			Action:   "若 TCP 正常而 TLS 失败，多半是被中间设备 reset 或 SNI 被阻断",
-		})
+		f := newFinding(lang, model.SevCritical, "TLS_FAIL", "tls", nil)
+		f.Detail = t.Err
+		fs = append(fs, f)
 		return fs
 	}
-	fs = append(fs, tlsOutcomeFindings(t, "TLS_", "")...)
+	fs = append(fs, tlsOutcomeFindings(lang, t, "TLS_")...)
 	return fs
 }
 
 // tlsOutcomeFindings classifies a successful handshake. codePrefix lets the
 // direct and the via-proxy handshake carry distinct finding codes.
-func tlsOutcomeFindings(t model.TLSResult, codePrefix, titlePrefix string) []model.Finding {
+func tlsOutcomeFindings(lang i18n.Lang, t model.TLSResult, codePrefix string) []model.Finding {
 	switch {
 	case t.MITMSuspect:
-		return []model.Finding{{
-			Severity: model.SevCritical,
-			Code:     codePrefix + "MITM",
-			Layer:    "tls",
-			Title:    titlePrefix + "TLS 疑似被中间人拦截",
-			Detail:   fmt.Sprintf("%s；证书 Subject=%s Issuer=%s", t.MITMReason, t.LeafSubject, t.LeafIssuer),
-			Action:   "确认是否安装了抓包/企业防火墙证书；AI API 的密钥会经过这台中间设备",
-		}}
+		code := codePrefix + "MITM"
+		vars := i18n.Vars{"reason": t.MITMReason, "subject": t.LeafSubject, "issuer": t.LeafIssuer}
+		f := newFinding(lang, model.SevCritical, code, "tls", vars)
+		f.Detail = detail(lang, code, vars)
+		return []model.Finding{f}
 	case t.Verified:
-		return []model.Finding{{
-			Severity: model.SevOK,
-			Code:     codePrefix + "OK",
-			Layer:    "tls",
-			Title:    titlePrefix + "TLS 握手正常",
-			Detail:   fmt.Sprintf("%s %s ALPN=%s Issuer=%s", t.Version, t.CipherSuite, t.ALPN, t.LeafIssuer),
-		}}
+		code := codePrefix + "OK"
+		vars := i18n.Vars{
+			"version": t.Version, "cipher": t.CipherSuite,
+			"alpn": t.ALPN, "issuer": t.LeafIssuer,
+		}
+		f := newFinding(lang, model.SevOK, code, "tls", vars)
+		f.Detail = detail(lang, code, vars)
+		return []model.Finding{f}
 	default:
-		return []model.Finding{{
-			Severity: model.SevWarn,
-			Code:     codePrefix + "UNVERIFIED",
-			Layer:    "tls",
-			Title:    titlePrefix + "TLS 握手成功但证书链无法验证",
-			Detail:   fmt.Sprintf("Subject=%s Issuer=%s；%s", t.LeafSubject, t.LeafIssuer, t.VerifyErr),
-		}}
+		code := codePrefix + "UNVERIFIED"
+		vars := i18n.Vars{"subject": t.LeafSubject, "issuer": t.LeafIssuer, "err": t.VerifyErr}
+		f := newFinding(lang, model.SevWarn, code, "tls", vars)
+		f.Detail = detail(lang, code, vars)
+		return []model.Finding{f}
 	}
 }
 
 // --------------------------------------------------------------- http rules
 
 func httpRules(r *model.Report) []model.Finding {
+	lang := langOf(r)
 	var fs []model.Finding
 	proxyOK := envProxyPathOK(r)
 	for _, h := range r.Probes.HTTP {
 		if h.SkippedReason != "" {
-			fs = append(fs, model.Finding{
-				Severity: model.SevInfo,
-				Code:     "HTTP_SKIPPED",
-				Layer:    "http",
-				Title:    fmt.Sprintf("跳过 HTTP 探测（%s）", h.Label),
-				Detail:   h.SkippedReason,
-			})
+			f := newFinding(lang, model.SevInfo, "HTTP_SKIPPED", "http", i18n.Vars{"label": h.Label})
+			f.Detail = h.SkippedReason
+			fs = append(fs, f)
 			continue
 		}
 		if !h.OK {
 			if h.Mode == "direct" && proxyOK {
-				fs = append(fs, model.Finding{
-					Severity: model.SevInfo,
-					Code:     "HTTP_DIRECT_BLOCKED_PROXY_OK",
-					Layer:    "http",
-					Title:    fmt.Sprintf("直连 HTTP 失败（%s，预期内：经环境变量代理出网）", h.Label),
-					Detail:   fmt.Sprintf("%s；经环境变量代理的请求已经成功，直连失败属于代理出网环境的正常形态", h.Err),
-				})
+				vars := i18n.Vars{"label": h.Label, "err": h.Err}
+				f := newFinding(lang, model.SevInfo, "HTTP_DIRECT_BLOCKED_PROXY_OK", "http", vars)
+				f.Detail = detail(lang, "HTTP_DIRECT_BLOCKED_PROXY_OK", vars)
+				fs = append(fs, f)
 				continue
 			}
-			fs = append(fs, model.Finding{
-				Severity: model.SevCritical,
-				Code:     "HTTP_FAIL",
-				Layer:    "http",
-				Title:    fmt.Sprintf("HTTP 请求失败（%s）", h.Label),
-				Detail:   h.Err,
-			})
+			f := newFinding(lang, model.SevCritical, "HTTP_FAIL", "http", i18n.Vars{"label": h.Label})
+			f.Detail = h.Err
+			fs = append(fs, f)
 			continue
 		}
+		vars := i18n.Vars{
+			"label": h.Label, "status": h.Status, "statustext": h.StatusText,
+			"proto": h.Proto, "server": h.Server,
+		}
+		var code string
+		var sev model.Severity
 		switch {
 		case h.Status == 401 || h.Status == 403:
-			fs = append(fs, model.Finding{
-				Severity: model.SevOK,
-				Code:     "HTTP_AUTH_REQUIRED",
-				Layer:    "http",
-				Title:    fmt.Sprintf("HTTP 可达（%s，需要鉴权）", h.Label),
-				Detail:   fmt.Sprintf("%s %d %s，proto=%s server=%s —— 链路在应用层是通的，缺的是 API Key 而不是网络", h.Label, h.Status, h.StatusText, h.Proto, h.Server),
-			})
+			code, sev = "HTTP_AUTH_REQUIRED", model.SevOK
 		case h.Status >= 500:
-			fs = append(fs, model.Finding{
-				Severity: model.SevWarn,
-				Code:     "HTTP_5XX",
-				Layer:    "http",
-				Title:    fmt.Sprintf("服务端 5xx（%s）", h.Label),
-				Detail:   fmt.Sprintf("%s %d %s server=%s", h.Label, h.Status, h.StatusText, h.Server),
-			})
+			code, sev = "HTTP_5XX", model.SevWarn
 		case h.Status >= 400:
-			fs = append(fs, model.Finding{
-				Severity: model.SevInfo,
-				Code:     "HTTP_4XX",
-				Layer:    "http",
-				Title:    fmt.Sprintf("HTTP %d（%s）", h.Status, h.Label),
-				Detail:   fmt.Sprintf("%s %d %s proto=%s", h.Label, h.Status, h.StatusText, h.Proto),
-			})
+			code, sev = "HTTP_4XX", model.SevInfo
 		default:
-			fs = append(fs, model.Finding{
-				Severity: model.SevOK,
-				Code:     "HTTP_OK",
-				Layer:    "http",
-				Title:    fmt.Sprintf("HTTP 正常（%s）", h.Label),
-				Detail:   fmt.Sprintf("%s %d %s proto=%s server=%s", h.Label, h.Status, h.StatusText, h.Proto, h.Server),
-			})
+			code, sev = "HTTP_OK", model.SevOK
 		}
+		f := newFinding(lang, sev, code, "http", vars)
+		f.Detail = detail(lang, code, vars)
+		fs = append(fs, f)
 	}
 	return fs
 }
@@ -1113,36 +1062,27 @@ func wsNotOfferedStatus(status int) bool {
 // ------------------------------------------------------------- stream rules
 
 func streamRules(r *model.Report, in Input) []model.Finding {
+	lang := in.lang()
 	var fs []model.Finding
 	if in.EnableWS {
 		w := r.Probes.WS
 		switch {
 		case !w.Attempted:
 		case w.OK:
-			fs = append(fs, model.Finding{
-				Severity: model.SevOK,
-				Code:     "WS_OK",
-				Layer:    "ws",
-				Title:    "WebSocket 升级成功",
-				Detail:   fmt.Sprintf("path=%s 101 Switching Protocols，Sec-WebSocket-Accept 校验通过；%s", w.Path, w.Note),
-			})
+			vars := i18n.Vars{"path": w.Path, "note": w.Note}
+			f := newFinding(lang, model.SevOK, "WS_OK", "ws", vars)
+			f.Detail = detail(lang, "WS_OK", vars)
+			fs = append(fs, f)
 		case wsNotOfferedStatus(w.Status):
-			fs = append(fs, model.Finding{
-				Severity: model.SevInfo,
-				Code:     "WS_NOT_OFFERED",
-				Layer:    "ws",
-				Title:    "该路径不提供 WebSocket",
-				Detail:   fmt.Sprintf("path=%s 返回 HTTP %d（%s）。链路本身已打通；如需验证 WS 请用 --ws-path 指定真实端点", w.Path, w.Status, w.Note),
-			})
+			vars := i18n.Vars{"path": w.Path, "status": w.Status, "note": w.Note}
+			f := newFinding(lang, model.SevInfo, "WS_NOT_OFFERED", "ws", vars)
+			f.Detail = detail(lang, "WS_NOT_OFFERED", vars)
+			fs = append(fs, f)
 		default:
-			fs = append(fs, model.Finding{
-				Severity: model.SevWarn,
-				Code:     "WS_FAIL",
-				Layer:    "ws",
-				Title:    "WebSocket 升级失败",
-				Detail:   fmt.Sprintf("path=%s status=%d %s %s", w.Path, w.Status, w.Note, w.Err),
-				Action:   "IDE Agent / MCP 长连接断流时优先查这一层",
-			})
+			vars := i18n.Vars{"path": w.Path, "status": w.Status, "note": w.Note, "err": w.Err}
+			f := newFinding(lang, model.SevWarn, "WS_FAIL", "ws", vars)
+			f.Detail = detail(lang, "WS_FAIL", vars)
+			fs = append(fs, f)
 		}
 	}
 	if in.EnableSSE {
@@ -1150,30 +1090,27 @@ func streamRules(r *model.Report, in Input) []model.Finding {
 		switch {
 		case !s.Attempted:
 		case s.OK:
-			fs = append(fs, model.Finding{
-				Severity: model.SevOK,
-				Code:     "SSE_OK",
-				Layer:    "sse",
-				Title:    "SSE 流可用",
-				Detail:   fmt.Sprintf("path=%s 收到 %d 个事件，首事件 %.0fms，流在 %.0fms 时仍打开", s.Path, s.Events, s.FirstEventMs, s.AliveAfterMs),
-			})
+			vars := i18n.Vars{
+				"path": s.Path, "events": s.Events,
+				"first": strconv.FormatFloat(s.FirstEventMs, 'f', 0, 64),
+				"alive": strconv.FormatFloat(s.AliveAfterMs, 'f', 0, 64),
+			}
+			f := newFinding(lang, model.SevOK, "SSE_OK", "sse", vars)
+			f.Detail = detail(lang, "SSE_OK", vars)
+			fs = append(fs, f)
 		case s.Status >= 400:
-			fs = append(fs, model.Finding{
-				Severity: model.SevInfo,
-				Code:     "SSE_NOT_OFFERED",
-				Layer:    "sse",
-				Title:    "该路径不提供 SSE",
-				Detail:   fmt.Sprintf("path=%s 返回 HTTP %d（%s）。链路本身已打通；如需验证流式请用 --sse-path 指定真实端点", s.Path, s.Status, s.Note),
-			})
+			vars := i18n.Vars{"path": s.Path, "status": s.Status, "note": s.Note}
+			f := newFinding(lang, model.SevInfo, "SSE_NOT_OFFERED", "sse", vars)
+			f.Detail = detail(lang, "SSE_NOT_OFFERED", vars)
+			fs = append(fs, f)
 		default:
-			fs = append(fs, model.Finding{
-				Severity: model.SevWarn,
-				Code:     "SSE_FAIL",
-				Layer:    "sse",
-				Title:    "SSE 流探测失败",
-				Detail:   fmt.Sprintf("path=%s status=%d content-type=%s %s %s", s.Path, s.Status, s.ContentType, s.Note, s.Err),
-				Action:   "流式响应被截断/首字节延迟过高时，检查代理是否缓冲了响应体",
-			})
+			vars := i18n.Vars{
+				"path": s.Path, "status": s.Status, "contenttype": s.ContentType,
+				"note": s.Note, "err": s.Err,
+			}
+			f := newFinding(lang, model.SevWarn, "SSE_FAIL", "sse", vars)
+			f.Detail = detail(lang, "SSE_FAIL", vars)
+			fs = append(fs, f)
 		}
 	}
 	return fs
@@ -1186,26 +1123,19 @@ func processRules(r *model.Report) []model.Finding {
 	if p == nil {
 		return nil
 	}
+	lang := langOf(r)
 	var fs []model.Finding
 	if p.Err != "" {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "PROC_INSPECT_FAILED",
-			Layer:    "process",
-			Title:    "无法读取进程套接字",
-			Detail:   p.Err,
-			Action:   "目标进程是 root 启动的，用 sudo 重跑可以拿到完整视图",
-		})
+		f := newFinding(lang, model.SevWarn, "PROC_INSPECT_FAILED", "process", nil)
+		f.Detail = p.Err
+		fs = append(fs, f)
 		return fs
 	}
 	if len(p.Sockets) == 0 {
-		fs = append(fs, model.Finding{
-			Severity: model.SevInfo,
-			Code:     "PROC_NO_SOCKETS",
-			Layer:    "process",
-			Title:    "进程当前没有网络连接",
-			Detail:   fmt.Sprintf("pid %v 没有打开任何 TCP/UDP 套接字", p.PIDs),
-		})
+		vars := i18n.Vars{"pids": p.PIDs}
+		f := newFinding(lang, model.SevInfo, "PROC_NO_SOCKETS", "process", vars)
+		f.Detail = detail(lang, "PROC_NO_SOCKETS", vars)
+		fs = append(fs, f)
 		return fs
 	}
 
@@ -1227,36 +1157,32 @@ func processRules(r *model.Report) []model.Finding {
 	}
 	if fake > 0 {
 		total := fake + cgnat + loop + pub
-		title := "该进程有出站连接落在 fake-IP 上"
+		titleID := i18n.FindingTitle("PROC_TRAFFIC_FAKEIP")
 		if fake == total {
-			title = "该进程的出站连接全部落在 fake-IP 上"
+			titleID = i18n.MsgID(string(i18n.FindingTitle("PROC_TRAFFIC_FAKEIP")) + ".all")
 		}
-		fs = append(fs, model.Finding{
+		vars := i18n.Vars{"fake": fake, "total": total}
+		f := model.Finding{
 			Severity: model.SevWarn,
 			Code:     "PROC_TRAFFIC_FAKEIP",
 			Layer:    "process",
-			Title:    title,
-			Detail:   fmt.Sprintf("%d/%d 条连接的对端是 fake-IP 地址，说明流量被 TUN 接管；一旦代理规则不覆盖该端口，连接就会静默挂死", fake, total),
-			Action:   "在代理客户端里为该进程/端口配置 DIRECT 或专用规则",
-		})
+			Title:    i18n.T(lang, titleID),
+			Detail:   detail(lang, "PROC_TRAFFIC_FAKEIP", vars),
+			Action:   i18n.T(lang, i18n.FindingAction("PROC_TRAFFIC_FAKEIP")),
+		}
+		fs = append(fs, f)
 	}
 	if cgnat > 0 {
-		fs = append(fs, model.Finding{
-			Severity: model.SevInfo,
-			Code:     "PROC_TRAFFIC_TAILSCALE",
-			Layer:    "process",
-			Title:    "该进程有 Tailscale/overlay 连接",
-			Detail:   fmt.Sprintf("%d 条连接的对端在 100.64.0.0/10 段", cgnat),
-		})
+		vars := i18n.Vars{"n": cgnat}
+		f := newFinding(lang, model.SevInfo, "PROC_TRAFFIC_TAILSCALE", "process", vars)
+		f.Detail = detail(lang, "PROC_TRAFFIC_TAILSCALE", vars)
+		fs = append(fs, f)
 	}
 	if pub > 0 && fake > 0 {
-		fs = append(fs, model.Finding{
-			Severity: model.SevWarn,
-			Code:     "PROC_SPLIT_PATH",
-			Layer:    "process",
-			Title:    "同一进程同时走真实 IP 和 fake-IP",
-			Detail:   fmt.Sprintf("真实公网 %d 条、fake-IP %d 条。分流规则不一致时，调试会出现「一半请求正常、一半超时」的诡异现象", pub, fake),
-		})
+		vars := i18n.Vars{"pub": pub, "fake": fake}
+		f := newFinding(lang, model.SevWarn, "PROC_SPLIT_PATH", "process", vars)
+		f.Detail = detail(lang, "PROC_SPLIT_PATH", vars)
+		fs = append(fs, f)
 	}
 	return fs
 }

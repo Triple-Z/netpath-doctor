@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 )
 
@@ -24,12 +25,16 @@ func severityOf(fs []model.Finding, code string) model.Severity {
 	return ""
 }
 
+// baseReport pins Lang to "zh" so the pre-existing Chinese assertions keep
+// their coverage; the English path is covered by TestAnalyzeEnglishHasNoCJK
+// and by internal/i18n's own TestEnglishOutputHasZeroCJK.
 func baseReport() *model.Report {
 	return &model.Report{
 		Tool:     "netpath-doctor",
 		Version:  "0.1.0",
 		Mode:     "target",
 		Platform: "darwin/arm64",
+		Lang:     string(i18n.LangZH),
 		Target:   model.Target{Host: "example.com", Port: 443, Scheme: "https"},
 	}
 }
@@ -661,7 +666,7 @@ func TestAttributeInterface(t *testing.T) {
 
 	tun := &model.Interface{Name: "utun1024", Kind: "tun-fakeip", IPv4: []string{"198.18.0.1/30"}}
 	route := &model.Route{Gateway: "198.18.0.1", Interface: "utun1024"}
-	got := AttributeInterface(tun, route, agents, []string{"Wi-Fi", "Tailscale", "Shadowrocket"})
+	got := AttributeInterface(i18n.LangZH, tun, route, agents, []string{"Wi-Fi", "Tailscale", "Shadowrocket"})
 	if got.Owner != "Clash Verge (mihomo core)" || got.PID != 1004 {
 		t.Fatalf("attribution = %+v, want the mihomo core", got)
 	}
@@ -670,28 +675,28 @@ func TestAttributeInterface(t *testing.T) {
 	}
 
 	ts := &model.Interface{Name: "utun8", Kind: "tailscale", IPv4: []string{"100.64.10.20/32"}}
-	got = AttributeInterface(ts, &model.Route{Interface: "utun8"}, agents, nil)
+	got = AttributeInterface(i18n.LangZH, ts, &model.Route{Interface: "utun8"}, agents, nil)
 	if got.Kind != "tailscale" || got.PID != 20003 {
 		t.Fatalf("tailscale attribution = %+v", got)
 	}
 
 	phys := &model.Interface{Name: "en0", Kind: "physical"}
-	got = AttributeInterface(phys, &model.Route{Interface: "en0"}, agents, nil)
+	got = AttributeInterface(i18n.LangZH, phys, &model.Route{Interface: "en0"}, agents, nil)
 	if got.Kind != "physical" || got.Confidence != "high" {
 		t.Fatalf("physical attribution = %+v", got)
 	}
 
 	loop := &model.Interface{Name: "lo0", Kind: "loopback"}
-	if got := AttributeInterface(loop, nil, agents, nil); got.Kind != "loopback" {
+	if got := AttributeInterface(i18n.LangZH, loop, nil, agents, nil); got.Kind != "loopback" {
 		t.Fatalf("loopback attribution = %+v", got)
 	}
 
-	if got := AttributeInterface(nil, nil, agents, nil); got.Confidence != "low" {
+	if got := AttributeInterface(i18n.LangZH, nil, nil, agents, nil); got.Confidence != "low" {
 		t.Fatalf("nil interface attribution = %+v", got)
 	}
 
 	unknown := &model.Interface{Name: "utun9", Kind: "tun"}
-	got = AttributeInterface(unknown, nil, nil, nil)
+	got = AttributeInterface(i18n.LangZH, unknown, nil, nil, nil)
 	if got.Confidence != "low" {
 		t.Fatalf("no agents must yield low confidence, got %+v", got)
 	}

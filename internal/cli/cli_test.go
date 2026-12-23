@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 )
 
@@ -39,7 +41,7 @@ func TestParseTarget(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseTarget(tc.raw, tc.portFlag, tc.pathFlag)
+			got, err := ParseTarget(i18n.LangEN, tc.raw, tc.portFlag, tc.pathFlag)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("ParseTarget(%q) err = %v, wantErr = %v", tc.raw, err, tc.wantErr)
 			}
@@ -79,7 +81,7 @@ func TestBaseURL(t *testing.T) {
 
 func mustTarget(t *testing.T, raw string) model.Target {
 	t.Helper()
-	tg, err := ParseTarget(raw, 0, "/")
+	tg, err := ParseTarget(i18n.LangEN, raw, 0, "/")
 	if err != nil {
 		t.Fatalf("ParseTarget(%q): %v", raw, err)
 	}
@@ -111,55 +113,55 @@ func TestWantTLSAndHTTP(t *testing.T) {
 		wantProbe string
 	}{
 		{
-			name: "plain http url runs http without tls",
-			raw:  "http://www.google.com",
+			name:    "plain http url runs http without tls",
+			raw:     "http://www.google.com",
 			wantTLS: false, wantHTTP: true, wantProbe: "http://www.google.com/",
 		},
 		{
-			name: "plain http url on custom port",
-			raw:  "http://localhost:3000/health",
+			name:    "plain http url on custom port",
+			raw:     "http://localhost:3000/health",
 			wantTLS: false, wantHTTP: true, wantProbe: "http://localhost:3000/health",
 		},
 		{
-			name: "http scheme on 443 stays plaintext unless forced",
-			raw:  "http://example.com:443",
+			name:    "http scheme on 443 stays plaintext unless forced",
+			raw:     "http://example.com:443",
 			wantTLS: false, wantHTTP: true, wantProbe: "http://example.com:443/",
 		},
 		{
-			name: "bare host:80 runs plain http",
-			raw:  "www.google.com:80",
+			name:    "bare host:80 runs plain http",
+			raw:     "www.google.com:80",
 			wantTLS: false, wantHTTP: true, wantProbe: "http://www.google.com/",
 		},
 		{
-			name: "bare host:8080 runs plain http",
-			raw:  "example.com:8080",
+			name:    "bare host:8080 runs plain http",
+			raw:     "example.com:8080",
 			wantTLS: false, wantHTTP: true, wantProbe: "http://example.com:8080/",
 		},
 		{
-			name: "https url runs tls and http",
-			raw:  "https://api.openai.com/v1/models",
+			name:    "https url runs tls and http",
+			raw:     "https://api.openai.com/v1/models",
 			wantTLS: true, wantHTTP: true, wantProbe: "https://api.openai.com/v1/models",
 		},
 		{
-			name: "ssh port skips both tls and http",
-			raw:  "github.com:22",
+			name:    "ssh port skips both tls and http",
+			raw:     "github.com:22",
 			wantTLS: false, wantHTTP: false, wantProbe: "http://github.com:22/",
 		},
 		{
-			name: "imaps port runs tls without http",
-			raw:  "imap.gmail.com:993",
+			name:    "imaps port runs tls without http",
+			raw:     "imap.gmail.com:993",
 			wantTLS: true, wantHTTP: false, wantProbe: "https://imap.gmail.com:993/",
 		},
 		{
-			name: "force tls on custom port",
-			raw:  "example.com:8080",
-			opts: Options{ForceTLS: true},
+			name:    "force tls on custom port",
+			raw:     "example.com:8080",
+			opts:    Options{ForceTLS: true},
 			wantTLS: true, wantHTTP: true, wantProbe: "https://example.com:8080/",
 		},
 		{
-			name: "no-http disables http on plain http url",
-			raw:  "http://www.google.com",
-			opts: Options{NoHTTP: true},
+			name:    "no-http disables http on plain http url",
+			raw:     "http://www.google.com",
+			opts:    Options{NoHTTP: true},
 			wantTLS: false, wantHTTP: false, wantProbe: "http://www.google.com/",
 		},
 	}
@@ -193,12 +195,69 @@ func TestParseFlagsVersion(t *testing.T) {
 }
 
 func TestParseFlagsRequiresTarget(t *testing.T) {
+	t.Setenv(i18n.EnvLang, string(i18n.LangZH))
 	var out, errb bytes.Buffer
 	code := Run(nil, &out, &errb)
 	if code != 2 {
 		t.Fatalf("exit code = %d, want 2", code)
 	}
 	if !strings.Contains(errb.String(), "需要一个目标") {
+		t.Fatalf("stderr = %q", errb.String())
+	}
+}
+
+func TestParseFlagsRequiresTargetEnglish(t *testing.T) {
+	t.Setenv(i18n.EnvLang, string(i18n.LangEN))
+	var out, errb bytes.Buffer
+	if code := Run(nil, &out, &errb); code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if !strings.Contains(errb.String(), "a target is required") {
+		t.Fatalf("stderr = %q", errb.String())
+	}
+	if cjkRe.MatchString(errb.String()) {
+		t.Fatalf("the English usage must not contain CJK:\n%s", errb.String())
+	}
+}
+
+// TestLangFlagBeatsEnvironment pins the documented precedence: an explicit
+// --lang wins over NETPATH_LANG, and the pre-scan happens before the flag set
+// is built so even --help speaks the requested language.
+func TestLangFlagBeatsEnvironment(t *testing.T) {
+	t.Setenv(i18n.EnvLang, string(i18n.LangZH))
+	for _, args := range [][]string{
+		{"--lang", "en", "--help"},
+		{"--lang=en", "--help"},
+		{"-lang", "en", "--help"},
+		{"-lang=en", "--help"},
+	} {
+		var out, errb bytes.Buffer
+		if code := Run(args, &out, &errb); code != 0 {
+			t.Fatalf("%v: exit code = %d, stderr = %s", args, code, errb.String())
+		}
+		if cjkRe.MatchString(errb.String()) {
+			t.Fatalf("%v: --lang en must win over NETPATH_LANG=zh:\n%s", args, errb.String())
+		}
+		if !strings.Contains(errb.String(), "Usage:") {
+			t.Fatalf("%v: stderr = %s", args, errb.String())
+		}
+	}
+
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--lang", "zh", "--help"}, &out, &errb); code != 0 {
+		t.Fatalf("exit code = %d, stderr = %s", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "用法:") {
+		t.Fatalf("stderr = %s", errb.String())
+	}
+}
+
+func TestLangFlagRejectsUnknownValue(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--lang", "fr", "example.com"}, &out, &errb); code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if !strings.Contains(errb.String(), "fr") || !strings.Contains(errb.String(), "en, zh") {
 		t.Fatalf("stderr = %q", errb.String())
 	}
 }
@@ -215,7 +274,7 @@ func TestParseFlagsAcceptsTargetAndFlags(t *testing.T) {
 		"--json", "--no-color", "--timeout", "3s", "--ws", "--sse",
 		"--ws-path", "/socket", "--sse-path", "/events", "--port", "8443",
 		"--fakeip-range", "10.99.0.0/16", "--max-ips", "1", "example.com",
-	}, &bytes.Buffer{})
+	}, &bytes.Buffer{}, i18n.LangEN)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
@@ -240,7 +299,7 @@ func TestParseFlagsAcceptsTargetAndFlags(t *testing.T) {
 }
 
 func TestParseFlagsPIDMode(t *testing.T) {
-	opts, err := parseFlags([]string{"--pid", "1234"}, &bytes.Buffer{})
+	opts, err := parseFlags([]string{"--pid", "1234"}, &bytes.Buffer{}, i18n.LangEN)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
@@ -250,7 +309,7 @@ func TestParseFlagsPIDMode(t *testing.T) {
 }
 
 func TestParseFlagsProcMode(t *testing.T) {
-	opts, err := parseFlags([]string{"--proc", "opencode"}, &bytes.Buffer{})
+	opts, err := parseFlags([]string{"--proc", "opencode"}, &bytes.Buffer{}, i18n.LangEN)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
@@ -260,20 +319,23 @@ func TestParseFlagsProcMode(t *testing.T) {
 }
 
 func TestDoHEndpointFromURL(t *testing.T) {
-	ep, err := dohEndpointFromURL("https://1.1.1.1/dns-query")
+	ep, err := dohEndpointFromURL(i18n.LangEN, "https://1.1.1.1/dns-query")
 	if err != nil {
 		t.Fatalf("dohEndpointFromURL: %v", err)
 	}
 	if ep.DialIP != "1.1.1.1" {
 		t.Fatalf("DialIP = %q", ep.DialIP)
 	}
-	if _, err := dohEndpointFromURL("http://1.1.1.1/dns-query"); err == nil {
+	if _, err := dohEndpointFromURL(i18n.LangEN, "http://1.1.1.1/dns-query"); err == nil {
 		t.Fatal("a plain-http DoH endpoint must be rejected")
 	}
-	if _, err := dohEndpointFromURL("://bad"); err == nil {
+	if _, err := dohEndpointFromURL(i18n.LangEN, "://bad"); err == nil {
 		t.Fatal("a malformed URL must be rejected")
 	}
 }
+
+// cjkRe matches a Han ideograph; an English report must never contain one.
+var cjkRe = regexp.MustCompile("[\u4e00-\u9fff]")
 
 func TestIsTTYOnBuffer(t *testing.T) {
 	if isTTY(&bytes.Buffer{}) {

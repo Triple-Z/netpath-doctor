@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/netparse"
 )
@@ -46,7 +47,13 @@ type DNSOptions struct {
 	DoH         []DoHEndpoint
 	EnableUDP   bool
 	EnableDoH   bool
+	// Lang selects the language of the natural-language explanation fields
+	// (SkippedReason, HijackReason). An empty value means the default (en).
+	Lang i18n.Lang
 }
+
+// lang normalises the option language, defaulting to English.
+func (o DNSOptions) lang() i18n.Lang { return i18n.OrDefault(o.Lang) }
 
 // SystemResolver is the platform hook for "what would an ordinary app get".
 type SystemResolver func(ctx context.Context, host string) ([]string, error)
@@ -56,7 +63,7 @@ func RunDNS(ctx context.Context, opts DNSOptions, sys SystemResolver) model.DNSR
 	res := model.DNSResult{Host: opts.Host}
 	if ip := net.ParseIP(opts.Host); ip != nil {
 		res.Skipped = true
-		res.SkippedReason = "target is an IP literal, no DNS involved"
+		res.SkippedReason = i18n.T(opts.lang(), i18n.MsgProbeDNSIPLiteral)
 		res.SystemIPs = []string{ip.String()}
 		res.ReferenceIPs = []string{ip.String()}
 		return res
@@ -108,7 +115,7 @@ func RunDNS(ctx context.Context, opts DNSOptions, sys SystemResolver) model.DNSR
 	}
 
 	res.FakeIP, res.FakeIPReason = classifyFakeIP(res.SystemIPs)
-	res.Hijacked, res.HijackReason = detectHijack(res)
+	res.Hijacked, res.HijackReason = detectHijack(res, opts.lang())
 	return res
 }
 
@@ -120,21 +127,23 @@ func classifyFakeIP(ips []string) (bool, string) {
 }
 
 // detectHijack compares the system answer against the authenticated reference.
-func detectHijack(res model.DNSResult) (bool, string) {
+func detectHijack(res model.DNSResult, lang i18n.Lang) (bool, string) {
 	if len(res.SystemIPs) == 0 {
 		return false, ""
 	}
 	if ip, reason := netparse.AnyFakeIP(res.SystemIPs); ip != "" {
 		if len(res.ReferenceIPs) > 0 {
-			return true, fmt.Sprintf("系统解析返回 fake-IP %s（%s），而 %s 返回真实地址 %s",
-				ip, reason, res.ReferenceVia, strings.Join(res.ReferenceIPs, ", "))
+			return true, i18n.T(lang, i18n.MsgProbeDNSHijackRef, i18n.Vars{
+				"ip": ip, "reason": reason, "via": res.ReferenceVia,
+				"ips": strings.Join(res.ReferenceIPs, ", "),
+			})
 		}
-		return true, fmt.Sprintf("系统解析返回 fake-IP %s（%s）", ip, reason)
+		return true, i18n.T(lang, i18n.MsgProbeDNSHijackFakeIP, i18n.Vars{"ip": ip, "reason": reason})
 	}
 	if len(res.ReferenceIPs) > 0 && !netparse.SameAddressSet(res.SystemIPs, res.ReferenceIPs) {
 		// Both public but different: could be CDN geo variance, still worth a
 		// note rather than a hijack verdict.
-		return false, fmt.Sprintf("系统解析与 %s 结果不一致（可能为 CDN 就近调度差异）", res.ReferenceVia)
+		return false, i18n.T(lang, i18n.MsgProbeDNSHijackMismatch, i18n.Vars{"via": res.ReferenceVia})
 	}
 	return false, ""
 }

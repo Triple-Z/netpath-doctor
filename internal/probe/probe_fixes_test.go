@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 )
 
 // ---------------------------------------------------------- proxy auth
@@ -99,6 +101,7 @@ func TestHTTPConnectHandshakeWithoutCredentialsSendsNoAuthHeader(t *testing.T) {
 	res := DialTCP(context.Background(), TCPOptions{
 		Host: "example.com", Port: 443, Timeout: 2 * time.Second,
 		Proxy: fmt.Sprintf("http://127.0.0.1:%d", port),
+		Lang:  i18n.LangZH,
 	})
 	if !res.OK {
 		t.Fatalf("plain CONNECT failed: %s", res.Err)
@@ -133,12 +136,26 @@ func TestHTTPConnectHandshakeExplainsProxyAuthRequired(t *testing.T) {
 	res := DialTCP(context.Background(), TCPOptions{
 		Host: "example.com", Port: 443, Timeout: 2 * time.Second,
 		Proxy: fmt.Sprintf("http://127.0.0.1:%d", port),
+		Lang:  i18n.LangZH,
 	})
 	if res.OK {
 		t.Fatal("a 407 CONNECT response must fail the probe")
 	}
 	if !strings.Contains(res.Err, "407") || !strings.Contains(res.Err, "认证") {
 		t.Fatalf("err = %q, want it to mention 407 and authentication", res.Err)
+	}
+
+	// The same failure must read as pure English when the report is English.
+	en := DialTCP(context.Background(), TCPOptions{
+		Host: "example.com", Port: 443, Timeout: 2 * time.Second,
+		Proxy: fmt.Sprintf("http://127.0.0.1:%d", port),
+		Lang:  i18n.LangEN,
+	})
+	if !strings.Contains(en.Err, "407") || !strings.Contains(en.Err, "authentication") {
+		t.Fatalf("err = %q, want it to mention 407 and authentication", en.Err)
+	}
+	if cjkRe.MatchString(en.Err) {
+		t.Fatalf("the English error must not contain CJK: %q", en.Err)
 	}
 }
 
@@ -400,7 +417,8 @@ func TestProbeSSESilentStreamReturnsAtHold(t *testing.T) {
 	u, _ := url.Parse(fmt.Sprintf("https://127.0.0.1:%d/silent", port))
 	start := time.Now()
 	res := ProbeSSE(context.Background(), SSEOptions{
-		URL: u, Timeout: 6 * time.Second, HoldFor: 300 * time.Millisecond, Insecure: true,
+		URL: u, Timeout: 6 * time.Second, HoldFor: 300 * time.Millisecond,
+		Insecure: true, Lang: i18n.LangZH,
 	})
 	elapsed := time.Since(start)
 
@@ -436,7 +454,8 @@ func TestProbeSSEServerClosesStream(t *testing.T) {
 
 	u, _ := url.Parse(fmt.Sprintf("https://127.0.0.1:%d/closed", port))
 	res := ProbeSSE(context.Background(), SSEOptions{
-		URL: u, Timeout: 5 * time.Second, HoldFor: 2 * time.Second, Insecure: true,
+		URL: u, Timeout: 5 * time.Second, HoldFor: 2 * time.Second,
+		Insecure: true, Lang: i18n.LangZH,
 	})
 	if res.Events != 1 {
 		t.Fatalf("events = %d, want 1", res.Events)

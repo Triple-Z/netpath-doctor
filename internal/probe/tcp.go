@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/netparse"
 )
@@ -28,6 +29,9 @@ type TCPOptions struct {
 	IP      string // dial this literal address instead of resolving Host
 	Timeout time.Duration
 	Proxy   string // empty for a direct dial
+	// Lang selects the language of the natural-language fields the TCP-layer
+	// probes produce. Empty means the default (en).
+	Lang i18n.Lang
 }
 
 // DialTCP performs one TCP handshake and reports how long it took.
@@ -65,7 +69,7 @@ func DialTCP(ctx context.Context, opts TCPOptions) model.TCPResult {
 		d := net.Dialer{Timeout: timeout}
 		conn, err = d.DialContext(cctx, "tcp", addr)
 	} else {
-		conn, err = dialViaProxy(cctx, opts.Proxy, opts.Host, opts.Port, timeout)
+		conn, err = dialViaProxy(cctx, opts.Proxy, opts.Host, opts.Port, timeout, opts.Lang)
 	}
 	res.DurationMs = msSince(start)
 	if err != nil {
@@ -91,7 +95,7 @@ func DialTCP(ctx context.Context, opts TCPOptions) model.TCPResult {
 
 // dialViaProxy establishes a tunnel through an HTTP CONNECT or SOCKS5 proxy and
 // returns the tunnelled connection.
-func dialViaProxy(ctx context.Context, proxyURL, host string, port int, timeout time.Duration) (net.Conn, error) {
+func dialViaProxy(ctx context.Context, proxyURL, host string, port int, timeout time.Duration, lang i18n.Lang) (net.Conn, error) {
 	phost, pport := netparse.ProxyHostPort(proxyURL)
 	if phost == "" {
 		return nil, fmt.Errorf("invalid proxy URL %q", proxyURL)
@@ -130,7 +134,7 @@ func dialViaProxy(ctx context.Context, proxyURL, host string, port int, timeout 
 			return nil, err
 		}
 	default:
-		if err := httpConnectHandshake(conn, user, pass, host, port); err != nil {
+		if err := httpConnectHandshake(conn, user, pass, host, port, lang); err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -174,7 +178,7 @@ func proxyCredentials(raw string) (string, string) {
 	return u.User.Username(), pass
 }
 
-func httpConnectHandshake(conn net.Conn, user, pass, host string, port int) error {
+func httpConnectHandshake(conn net.Conn, user, pass, host string, port int, lang i18n.Lang) error {
 	target := netparse.JoinHostPort(host, port)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n", target, target)
@@ -194,7 +198,7 @@ func httpConnectHandshake(conn net.Conn, user, pass, host string, port int) erro
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusProxyAuthRequired {
-			return fmt.Errorf("proxy CONNECT returned %s (代理需要认证，请在代理 URL 里带上 user:password)", resp.Status)
+			return fmt.Errorf("%s", i18n.T(lang, i18n.MsgProbeProxyAuth, i18n.Vars{"status": resp.Status}))
 		}
 		return fmt.Errorf("proxy CONNECT returned %s", resp.Status)
 	}
@@ -396,12 +400,15 @@ type WSOptions struct {
 	Timeout  time.Duration
 	Proxy    string
 	Insecure bool
+	// Lang selects the language of WSResult.Note. Empty means the default (en).
+	Lang i18n.Lang
 }
 
 // ProbeWS performs an RFC 6455 upgrade handshake and, on success, waits briefly
 // for a server frame.
 func ProbeWS(ctx context.Context, opts WSOptions) model.WSResult {
 	res := model.WSResult{Attempted: true, Path: opts.Path}
+	lang := i18n.OrDefault(opts.Lang)
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 6 * time.Second
@@ -420,7 +427,7 @@ func ProbeWS(ctx context.Context, opts WSOptions) model.WSResult {
 	start := time.Now()
 	// RFC 6455 upgrades over HTTP/1.1 only; offering h2 in ALPN would make the
 	// server speak HTTP/2 while we write an HTTP/1.1 request.
-	conn, err := dialRaw(cctx, opts.Host, opts.Port, opts.IP, opts.TLS, opts.SNI, opts.Proxy, timeout, opts.Insecure, []string{"http/1.1"})
+	conn, err := dialRaw(cctx, opts.Host, opts.Port, opts.IP, opts.TLS, opts.SNI, opts.Proxy, timeout, opts.Insecure, []string{"http/1.1"}, lang)
 	if err != nil {
 		res.Err = err.Error()
 		res.DurationMs = msSince(start)
@@ -461,14 +468,14 @@ func ProbeWS(ctx context.Context, opts WSOptions) model.WSResult {
 	res.DurationMs = msSince(start)
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		res.Note = fmt.Sprintf("server did not upgrade (HTTP %d)", resp.StatusCode)
+		res.Note = i18n.T(lang, i18n.MsgProbeWSNoUpgrade, i18n.Vars{"status": resp.StatusCode})
 		return res
 	}
 	want := wsAccept(key)
 	got := resp.Header.Get("Sec-WebSocket-Accept")
 	res.AcceptOK = got == want
 	if !res.AcceptOK {
-		res.Note = "Sec-WebSocket-Accept mismatch"
+		res.Note = i18n.T(lang, i18n.MsgProbeWSAcceptMismatch)
 		return res
 	}
 	res.OK = true
@@ -479,9 +486,9 @@ func ProbeWS(ctx context.Context, opts WSOptions) model.WSResult {
 	frame, err := readWSFrame(br)
 	if err == nil {
 		res.FrameRead = true
-		res.Note = "received " + frame
+		res.Note = i18n.T(lang, i18n.MsgProbeWSFrame, i18n.Vars{"frame": frame})
 	} else {
-		res.Note = "upgraded, no server frame within 1.5s"
+		res.Note = i18n.T(lang, i18n.MsgProbeWSNoFrame)
 	}
 	return res
 }
@@ -536,12 +543,15 @@ type SSEOptions struct {
 	Proxy    string
 	IP       string
 	Insecure bool
+	// Lang selects the language of SSEResult.Note. Empty means the default (en).
+	Lang i18n.Lang
 }
 
 // ProbeSSE issues a streaming GET and checks that the response really is an
 // event stream that stays open.
 func ProbeSSE(ctx context.Context, opts SSEOptions) model.SSEResult {
 	res := model.SSEResult{Attempted: true, Path: opts.URL.Path}
+	lang := i18n.OrDefault(opts.Lang)
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -584,11 +594,11 @@ func ProbeSSE(ctx context.Context, opts SSEOptions) model.SSEResult {
 	res.ContentType = resp.Header.Get("Content-Type")
 
 	if resp.StatusCode >= 400 {
-		res.Note = fmt.Sprintf("HTTP %d：链路已打通，但该路径不提供 SSE（通常是缺少鉴权或路径不对）", resp.StatusCode)
+		res.Note = i18n.T(lang, i18n.MsgProbeSSEHTTP4xx, i18n.Vars{"status": resp.StatusCode})
 		return res
 	}
 	if !strings.Contains(strings.ToLower(res.ContentType), "text/event-stream") {
-		res.Note = "响应不是 text/event-stream"
+		res.Note = i18n.T(lang, i18n.MsgProbeSSENotStream)
 		return res
 	}
 
@@ -642,9 +652,9 @@ readLoop:
 			if l.err != nil {
 				streamAlive = false
 				if errors.Is(l.err, io.EOF) {
-					res.Note = "流被服务端关闭"
+					res.Note = i18n.T(lang, i18n.MsgProbeSSEClosed)
 				} else if !isBenignStreamErr(l.err) {
-					res.Note = "读取事件流失败：" + l.err.Error()
+					res.Note = i18n.T(lang, i18n.MsgProbeSSEReadFail, i18n.Vars{"err": l.err.Error()})
 				}
 				break readLoop
 			}
@@ -664,13 +674,13 @@ readLoop:
 	res.OK = res.StreamOpen
 	switch {
 	case res.Events > 0 && !streamAlive:
-		res.Note = fmt.Sprintf("收到 %d 个事件，但流在 %s 内被服务端关闭", res.Events, hold)
+		res.Note = i18n.T(lang, i18n.MsgProbeSSEEventsClosed, i18n.Vars{"events": res.Events, "hold": hold.String()})
 	case res.Events > 0:
-		res.Note = fmt.Sprintf("收到 %d 个事件，流在 %s 内保持打开", res.Events, hold)
+		res.Note = i18n.T(lang, i18n.MsgProbeSSEEventsOpen, i18n.Vars{"events": res.Events, "hold": hold.String()})
 	case res.StreamOpen:
-		res.Note = fmt.Sprintf("未收到事件，但流在 %s 内保持打开（保活正常）", hold)
+		res.Note = i18n.T(lang, i18n.MsgProbeSSENoEventsOpen, i18n.Vars{"hold": hold.String()})
 	case res.Note == "":
-		res.Note = fmt.Sprintf("未在 %s 内收到任何事件", hold)
+		res.Note = i18n.T(lang, i18n.MsgProbeSSENoEvents, i18n.Vars{"hold": hold.String()})
 	}
 	return res
 }

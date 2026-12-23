@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Triple-Z/netpath-doctor/internal/diagnose"
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 )
 
@@ -17,9 +18,12 @@ func fixtureReport() *model.Report {
 		GeneratedAt: time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC),
 		Platform:    "darwin/arm64",
 		Mode:        "target",
-		Target:      model.Target{Raw: "github.com:22", Host: "github.com", Port: 22, Scheme: "tcp"},
-		Env:         model.EnvProxy{NoProxy: "127.0.0.1,localhost,::1"},
-		SysProxy:    &model.SystemProxy{},
+		// The Chinese assertions below exercise the zh catalogue; the English
+		// rendering is covered by TestRenderEnglishHasNoCJK.
+		Lang:     string(i18n.LangZH),
+		Target:   model.Target{Raw: "github.com:22", Host: "github.com", Port: 22, Scheme: "tcp"},
+		Env:      model.EnvProxy{NoProxy: "127.0.0.1,localhost,::1"},
+		SysProxy: &model.SystemProxy{},
 		DNSConfig: &model.DNSConfig{Resolvers: []model.Resolver{
 			{Index: 1, Nameservers: []string{"114.114.114.114"}, Reach: "0x00000002 (Reachable)"},
 		}},
@@ -94,7 +98,7 @@ func TestRenderTopologyPlain(t *testing.T) {
 		"应用层首包",
 		"TLS 握手",
 		"HTTP/1.1 & HTTP/2",
-		"WebSocket Upgrade",
+		"WebSocket 升级",
 		"SSE 流式保活",
 		"诊断结论",
 		"L7_SWALLOWED",
@@ -220,7 +224,7 @@ func TestJSON(t *testing.T) {
 	if err := json.Unmarshal(b, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	for _, key := range []string{"tool", "version", "platform", "mode", "target", "dns", "probes", "findings", "verdict", "attribution"} {
+	for _, key := range []string{"tool", "version", "platform", "mode", "lang", "target", "dns", "probes", "findings", "verdict", "attribution"} {
 		if _, ok := decoded[key]; !ok {
 			t.Errorf("JSON is missing the %q key", key)
 		}

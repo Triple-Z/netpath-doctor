@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/netparse"
 )
@@ -31,7 +31,7 @@ func parseProxyURL(raw string) (*url.URL, error) {
 
 // dialRaw opens a TCP (optionally TLS) connection, optionally through a proxy
 // and optionally to a pinned IP.
-func dialRaw(ctx context.Context, host string, port int, ip string, useTLS bool, sni string, proxy string, timeout time.Duration, insecure bool, alpn []string) (net.Conn, error) {
+func dialRaw(ctx context.Context, host string, port int, ip string, useTLS bool, sni string, proxy string, timeout time.Duration, insecure bool, alpn []string, lang i18n.Lang) (net.Conn, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -40,7 +40,7 @@ func dialRaw(ctx context.Context, host string, port int, ip string, useTLS bool,
 		err  error
 	)
 	if proxy != "" {
-		conn, err = dialViaProxy(ctx, proxy, host, port, timeout)
+		conn, err = dialViaProxy(ctx, proxy, host, port, timeout, lang)
 	} else {
 		dialHost := host
 		if ip != "" {
@@ -215,6 +215,8 @@ type TLSOptions struct {
 	Proxy    string
 	Timeout  time.Duration
 	Insecure bool
+	// Lang selects the language of MITMReason. Empty means the default (en).
+	Lang i18n.Lang
 }
 
 // mitmIssuerHints are substrings that identify a TLS-intercepting middlebox.
@@ -229,6 +231,7 @@ var mitmIssuerHints = []string{
 // ProbeTLS performs a TLS handshake and classifies the presented certificate.
 func ProbeTLS(ctx context.Context, o TLSOptions) model.TLSResult {
 	res := model.TLSResult{Attempted: true}
+	lang := i18n.OrDefault(o.Lang)
 	timeout := o.Timeout
 	if timeout <= 0 {
 		timeout = 6 * time.Second
@@ -255,7 +258,7 @@ func ProbeTLS(ctx context.Context, o TLSOptions) model.TLSResult {
 		dialHost = o.IP
 	}
 	if o.Proxy != "" {
-		conn, err = dialViaProxy(cctx, o.Proxy, o.Host, o.Port, timeout)
+		conn, err = dialViaProxy(cctx, o.Proxy, o.Host, o.Port, timeout, o.Lang)
 	} else {
 		d := net.Dialer{Timeout: timeout}
 		conn, err = d.DialContext(cctx, "tcp", net.JoinHostPort(dialHost, strconv.Itoa(o.Port)))
@@ -318,19 +321,19 @@ func ProbeTLS(ctx context.Context, o TLSOptions) model.TLSResult {
 		for _, hint := range mitmIssuerHints {
 			if strings.Contains(issuerLower, hint) {
 				res.MITMSuspect = true
-				res.MITMReason = fmt.Sprintf("证书 Issuer/Subject 含 %q，疑似中间人拦截", hint)
+				res.MITMReason = i18n.T(lang, i18n.MsgProbeTLSMITMIssuer, i18n.Vars{"hint": hint})
 				break
 			}
 		}
 		if !res.MITMSuspect && res.SelfSigned {
 			res.MITMSuspect = true
-			res.MITMReason = "服务端证书为自签名（Subject == Issuer）"
+			res.MITMReason = i18n.T(lang, i18n.MsgProbeTLSMITMSelfSign)
 		}
 		if !res.MITMSuspect && !res.Verified {
 			var uae x509.UnknownAuthorityError
 			if errors.As(verr, &uae) {
 				res.MITMSuspect = true
-				res.MITMReason = "证书链无法链接到系统信任根（UnknownAuthority），疑似企业防火墙/抓包工具替换证书"
+				res.MITMReason = i18n.T(lang, i18n.MsgProbeTLSMITMUnknownCA)
 			}
 		}
 	}
