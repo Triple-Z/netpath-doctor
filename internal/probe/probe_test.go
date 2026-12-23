@@ -8,14 +8,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/netparse"
 )
+
+// cjkRe matches a Han ideograph; an English report must never contain one.
+var cjkRe = regexp.MustCompile("[\u4e00-\u9fff]")
 
 // ---------------------------------------------------------------- pure bits
 
@@ -94,7 +99,7 @@ func TestDetectHijack(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, reason := detectHijack(tc.res)
+			got, reason := detectHijack(tc.res, i18n.LangEN)
 			if got != tc.want {
 				t.Fatalf("detectHijack = %v (%s), want %v", got, reason, tc.want)
 			}
@@ -651,7 +656,8 @@ func TestProbeSSE(t *testing.T) {
 
 	authURL, _ := url.Parse(fmt.Sprintf("https://127.0.0.1:%d/auth", port))
 	auth := ProbeSSE(context.Background(), SSEOptions{
-		URL: authURL, Timeout: 3 * time.Second, HoldFor: 200 * time.Millisecond, Insecure: true,
+		URL: authURL, Timeout: 3 * time.Second, HoldFor: 200 * time.Millisecond,
+		Insecure: true, Lang: i18n.LangZH,
 	})
 	if auth.OK {
 		t.Fatal("a 401 must not count as a live stream")

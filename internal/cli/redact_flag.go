@@ -4,15 +4,16 @@ import (
 	"flag"
 
 	"github.com/Triple-Z/netpath-doctor/internal/diagnose"
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 	"github.com/Triple-Z/netpath-doctor/internal/redact"
 )
 
 // registerRedactFlags adds the share-safe output switch (and its --share alias)
 // to the flag set. Both flags write the same option field.
-func registerRedactFlags(fs *flag.FlagSet, o *Options) {
-	fs.BoolVar(&o.Redact, "redact", false, "脱敏输出：抹除内网/公网 IP、用户名、家目录、MAC、启动参数与内网域名后缀，可安全分享")
-	fs.BoolVar(&o.Redact, "share", false, "--redact 的别名")
+func registerRedactFlags(fs *flag.FlagSet, o *Options, lang i18n.Lang) {
+	fs.BoolVar(&o.Redact, "redact", false, i18n.T(lang, i18n.MsgFlagRedact))
+	fs.BoolVar(&o.Redact, "share", false, i18n.T(lang, i18n.MsgFlagShare))
 }
 
 // applyRedaction is the single redaction entry point used by Run. It always

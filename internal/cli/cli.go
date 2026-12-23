@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Triple-Z/netpath-doctor/internal/diagnose"
+	"github.com/Triple-Z/netpath-doctor/internal/i18n"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/linuxparse"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/netparse"
@@ -55,6 +56,11 @@ type Options struct {
 	FakeIPRange string
 	MaxIPs      int
 	Redact      bool
+	// Lang is the resolved output language. It is decided before the flag set
+	// is built so that --help and flag parse errors speak it too.
+	Lang i18n.Lang
+	// LangRaw is the raw --lang value, kept so the flag package can consume it.
+	LangRaw string
 }
 
 // tlsPorts are the ports we assume speak TLS when no scheme is given.
@@ -69,7 +75,14 @@ var nonHTTPTLSPorts = map[int]bool{853: true, 993: true, 995: true, 465: true}
 
 // Run is the entry point used by main.
 func Run(args []string, stdout, stderr io.Writer) int {
-	opts, err := parseFlags(args, stderr)
+	// The language has to be known before the flag set exists: `--help` and
+	// flag parse errors are rendered through fs.Usage / fs.PrintDefaults.
+	lang, err := i18n.Detect(args, os.Getenv)
+	if err != nil {
+		fmt.Fprintln(stderr, "netpath-doctor:", err)
+		return 2
+	}
+	opts, err := parseFlags(args, stderr, lang)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -99,7 +112,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, string(b))
 		return 0
 	}
-	fmt.Fprint(stdout, render.Render(report, attr, render.Options{Color: !opts.NoColor && isTTY(stdout)}))
+	fmt.Fprint(stdout, render.Render(report, attr, render.Options{
+		Color: !opts.NoColor && isTTY(stdout),
+		Lang:  opts.Lang,
+	}))
 	return 0
 }
 
@@ -115,63 +131,76 @@ func isTTY(w io.Writer) bool {
 	return st.Mode()&os.ModeCharDevice != 0
 }
 
-func parseFlags(args []string, stderr io.Writer) (*Options, error) {
+func parseFlags(args []string, stderr io.Writer, lang i18n.Lang) (*Options, error) {
+	lang = i18n.OrDefault(lang)
 	fs := flag.NewFlagSet("netpath-doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	o := &Options{}
+	o := &Options{Lang: lang}
 
-	fs.IntVar(&o.PID, "pid", 0, "inspect the sockets of a running process instead of a target")
-	fs.StringVar(&o.Proc, "proc", "", "inspect every process whose command line contains this name")
-	fs.IntVar(&o.Port, "port", 0, "target port (default 443, or taken from host:port / URL)")
-	fs.StringVar(&o.Path, "path", "/", "HTTP path used for the HTTP / WS / SSE probes")
-	fs.BoolVar(&o.JSON, "json", false, "emit machine-readable JSON")
-	fs.BoolVar(&o.NoColor, "no-color", false, "disable ANSI colour")
-	fs.DurationVar(&o.Timeout, "timeout", 8*time.Second, "per-layer timeout")
-	fs.BoolVar(&o.WS, "ws", false, "probe a WebSocket upgrade")
-	fs.StringVar(&o.WSPath, "ws-path", "/", "path used by the WebSocket probe")
-	fs.BoolVar(&o.SSE, "sse", false, "probe a server-sent-events stream")
-	fs.StringVar(&o.SSEPath, "sse-path", "/", "path used by the SSE probe")
-	fs.DurationVar(&o.Hold, "sse-hold", 2*time.Second, "how long to hold an SSE stream open")
-	fs.BoolVar(&o.NoDoH, "no-doh", false, "skip the authenticated DoH reference lookup")
-	fs.StringVar(&o.DoH, "doh", "", "custom DoH endpoint, e.g. https://1.1.1.1/dns-query (repeatable via comma)")
-	fs.BoolVar(&o.NoUDP, "no-udp", false, "skip raw UDP queries to the configured nameservers")
-	fs.BoolVar(&o.NoHTTP, "no-http", false, "skip the HTTP/1.1 and HTTP/2 probes")
-	fs.BoolVar(&o.NoTLS, "no-tls", false, "force plain-text probing even on a TLS port")
-	fs.BoolVar(&o.ForceTLS, "tls", false, "force a TLS probe even on a non-standard port")
-	fs.BoolVar(&o.Insecure, "insecure", false, "skip TLS certificate verification for the probes")
-	fs.BoolVar(&o.Verbose, "v", false, "verbose output")
-	fs.BoolVar(&o.ShowVersion, "version", false, "print the version and exit")
-	fs.StringVar(&o.FakeIPRange, "fakeip-range", "", "extra CIDR to treat as fake-IP (comma separated)")
-	fs.IntVar(&o.MaxIPs, "max-ips", 2, "how many resolved addresses to trace")
-	registerRedactFlags(fs, o)
+	fs.IntVar(&o.PID, "pid", 0, i18n.T(lang, i18n.MsgFlagPID))
+	fs.StringVar(&o.Proc, "proc", "", i18n.T(lang, i18n.MsgFlagProc))
+	fs.IntVar(&o.Port, "port", 0, i18n.T(lang, i18n.MsgFlagPort))
+	fs.StringVar(&o.Path, "path", "/", i18n.T(lang, i18n.MsgFlagPath))
+	fs.BoolVar(&o.JSON, "json", false, i18n.T(lang, i18n.MsgFlagJSON))
+	fs.BoolVar(&o.NoColor, "no-color", false, i18n.T(lang, i18n.MsgFlagNoColor))
+	fs.DurationVar(&o.Timeout, "timeout", 8*time.Second, i18n.T(lang, i18n.MsgFlagTimeout))
+	fs.BoolVar(&o.WS, "ws", false, i18n.T(lang, i18n.MsgFlagWS))
+	fs.StringVar(&o.WSPath, "ws-path", "/", i18n.T(lang, i18n.MsgFlagWSPath))
+	fs.BoolVar(&o.SSE, "sse", false, i18n.T(lang, i18n.MsgFlagSSE))
+	fs.StringVar(&o.SSEPath, "sse-path", "/", i18n.T(lang, i18n.MsgFlagSSEPath))
+	fs.DurationVar(&o.Hold, "sse-hold", 2*time.Second, i18n.T(lang, i18n.MsgFlagSSEHold))
+	fs.BoolVar(&o.NoDoH, "no-doh", false, i18n.T(lang, i18n.MsgFlagNoDoH))
+	fs.StringVar(&o.DoH, "doh", "", i18n.T(lang, i18n.MsgFlagDoH))
+	fs.BoolVar(&o.NoUDP, "no-udp", false, i18n.T(lang, i18n.MsgFlagNoUDP))
+	fs.BoolVar(&o.NoHTTP, "no-http", false, i18n.T(lang, i18n.MsgFlagNoHTTP))
+	fs.BoolVar(&o.NoTLS, "no-tls", false, i18n.T(lang, i18n.MsgFlagNoTLS))
+	fs.BoolVar(&o.ForceTLS, "tls", false, i18n.T(lang, i18n.MsgFlagTLS))
+	fs.BoolVar(&o.Insecure, "insecure", false, i18n.T(lang, i18n.MsgFlagInsecure))
+	fs.BoolVar(&o.Verbose, "v", false, i18n.T(lang, i18n.MsgFlagVerbose))
+	fs.BoolVar(&o.ShowVersion, "version", false, i18n.T(lang, i18n.MsgFlagVersion))
+	fs.StringVar(&o.FakeIPRange, "fakeip-range", "", i18n.T(lang, i18n.MsgFlagFakeIPRange))
+	fs.IntVar(&o.MaxIPs, "max-ips", 2, i18n.T(lang, i18n.MsgFlagMaxIPs))
+	// The language itself is already resolved by the pre-scan, but the flag is
+	// still registered so it shows up in --help and is consumed by the parser.
+	fs.StringVar(&o.LangRaw, "lang", "", i18n.T(lang, i18n.MsgFlagLang))
+	registerRedactFlags(fs, o, lang)
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, `netpath-doctor — 多代理共存下的 AI 工具链网络诊断器
-
-用法:
-  netpath-doctor [flags] <domain | host:port | url>
-  netpath-doctor --pid <pid>
-  netpath-doctor --proc <name>
-
-示例:
-  netpath-doctor api.anthropic.com
-  netpath-doctor github.com:22
-  netpath-doctor --ws --sse https://api.openai.com/v1
-  netpath-doctor --json api.anthropic.com
-  netpath-doctor --proc opencode
-
-Flags:
-`)
+		fmt.Fprintf(stderr, "%s\n\n%s\n%s\n%s\n%s\n\n%s\n%s\n%s\n%s\n%s\n%s\n\n%s\n",
+			i18n.T(lang, i18n.MsgUsageTitle),
+			i18n.T(lang, i18n.MsgUsageUsage),
+			i18n.T(lang, i18n.MsgUsageLineTarget),
+			i18n.T(lang, i18n.MsgUsageLinePID),
+			i18n.T(lang, i18n.MsgUsageLineProc),
+			i18n.T(lang, i18n.MsgUsageExamples),
+			i18n.T(lang, i18n.MsgUsageExample1),
+			i18n.T(lang, i18n.MsgUsageExample2),
+			i18n.T(lang, i18n.MsgUsageExample3),
+			i18n.T(lang, i18n.MsgUsageExample4),
+			i18n.T(lang, i18n.MsgUsageExample5),
+			i18n.T(lang, i18n.MsgUsageFlags),
+		)
 		fs.PrintDefaults()
 	}
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	if o.LangRaw != "" {
+		// The pre-scan already validated this, but `--lang` may also arrive
+		// after "--" or in a form the pre-scan deliberately skipped.
+		parsed, ok := i18n.Parse(o.LangRaw)
+		if !ok {
+			return nil, fmt.Errorf("%s", i18n.T(lang, i18n.MsgErrLangUnknown, i18n.Vars{
+				"source": "--lang", "value": o.LangRaw,
+			}))
+		}
+		o.Lang = parsed
+	}
 	rest := fs.Args()
 	if !o.ShowVersion && o.PID == 0 && o.Proc == "" && len(rest) == 0 {
 		fs.Usage()
-		return nil, errors.New("需要一个目标（域名 / host:port / URL），或使用 --pid / --proc")
+		return nil, errors.New(i18n.T(o.Lang, i18n.MsgErrNeedTarget))
 	}
 	if len(rest) > 0 {
 		o.Target = rest[0]
@@ -180,17 +209,20 @@ Flags:
 }
 
 // ParseTarget normalises the CLI argument into a Target.
-func ParseTarget(raw string, portFlag int, pathFlag string) (model.Target, error) {
+func ParseTarget(lang i18n.Lang, raw string, portFlag int, pathFlag string) (model.Target, error) {
+	lang = i18n.OrDefault(lang)
 	t := model.Target{Raw: raw, Path: pathFlag}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return t, errors.New("empty target")
+		return t, errors.New(i18n.T(lang, i18n.MsgErrEmptyTarget))
 	}
 
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil {
-			return t, fmt.Errorf("无法解析 URL %q: %w", raw, err)
+			return t, fmt.Errorf("%s", i18n.T(lang, i18n.MsgErrParseURL, i18n.Vars{
+				"url": raw, "err": err.Error(),
+			}))
 		}
 		t.Scheme = u.Scheme
 		t.Host = u.Hostname()
@@ -267,6 +299,7 @@ func defaultPort(scheme string, portFlag int) int {
 // attribution.
 func Diagnose(ctx context.Context, opts *Options) (*model.Report, diagnose.Attribution, error) {
 	start := time.Now()
+	lang := i18n.OrDefault(opts.Lang)
 
 	if opts.FakeIPRange != "" {
 		for _, cidr := range strings.Split(opts.FakeIPRange, ",") {
@@ -287,6 +320,7 @@ func Diagnose(ctx context.Context, opts *Options) (*model.Report, diagnose.Attri
 		GeneratedAt: time.Now(),
 		Platform:    runtime.GOOS + "/" + runtime.GOARCH,
 		Mode:        "target",
+		Lang:        lang.String(),
 	}
 	rep.Env = netparse.EnvProxyFrom(os.LookupEnv)
 
@@ -300,7 +334,7 @@ func Diagnose(ctx context.Context, opts *Options) (*model.Report, diagnose.Attri
 			return nil, diagnose.Attribution{}, err
 		}
 	} else {
-		t, err := ParseTarget(opts.Target, opts.Port, opts.Path)
+		t, err := ParseTarget(lang, opts.Target, opts.Port, opts.Path)
 		if err != nil {
 			return nil, diagnose.Attribution{}, err
 		}
@@ -405,6 +439,7 @@ func probeProxyReachability(ctx context.Context, env model.EnvProxy, timeout tim
 func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Report, opts *Options) (diagnose.Attribution, error) {
 	collectEnvironment(ctx, col, rep)
 	t := rep.Target
+	lang := repLang(rep, opts)
 
 	// --- DNS -------------------------------------------------------------
 	dohEps := probe.DefaultDoHEndpoints
@@ -415,7 +450,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 			if raw == "" {
 				continue
 			}
-			ep, err := dohEndpointFromURL(raw)
+			ep, err := dohEndpointFromURL(lang, raw)
 			if err != nil {
 				return diagnose.Attribution{}, err
 			}
@@ -433,6 +468,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		DoH:         dohEps,
 		EnableUDP:   !opts.NoUDP,
 		EnableDoH:   !opts.NoDoH,
+		Lang:        lang,
 	}, col.SystemResolve)
 
 	// --- route / interface ----------------------------------------------
@@ -478,7 +514,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 	if len(rep.Routes) > 0 {
 		egressRoute = &rep.Routes[0]
 	}
-	attr := diagnose.AttributeInterface(egressIface, egressRoute, rep.Agents, services)
+	attr := diagnose.AttributeInterface(lang, egressIface, egressRoute, rep.Agents, services)
 
 	// --- probes ----------------------------------------------------------
 	primaryIP := ""
@@ -487,7 +523,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 	}
 
 	directTCP := probe.DialTCP(ctx, probe.TCPOptions{
-		Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout,
+		Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout, Lang: lang,
 	})
 	rep.Probes.TCP = append(rep.Probes.TCP, directTCP)
 
@@ -495,7 +531,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 	proxyTCPOK := false
 	if proxyURL != "" {
 		viaProxy := probe.DialTCP(ctx, probe.TCPOptions{
-			Host: t.Host, Port: t.Port, Timeout: opts.Timeout, Proxy: proxyURL,
+			Host: t.Host, Port: t.Port, Timeout: opts.Timeout, Proxy: proxyURL, Lang: lang,
 		})
 		rep.Probes.TCP = append(rep.Probes.TCP, viaProxy)
 		proxyTCPOK = viaProxy.OK
@@ -515,7 +551,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 	// burn a full `--timeout` on a path we already know is dead (3 x 8s = 24s
 	// of waiting in a proxy-only environment). Short-circuit them instead.
 	directBlocked := !directTCP.OK
-	directSkipReason := fmt.Sprintf("直连 TCP 已失败（%s），跳过同样走直连的探测", directTCP.Err)
+	directSkipReason := i18n.T(lang, i18n.MsgSkipDirectTCPFailed, i18n.Vars{"err": directTCP.Err})
 
 	tlsWanted := wantTLS(t, opts)
 	if _, ok := probe.IsBannerPort(t.Port); ok && !tlsWanted {
@@ -523,7 +559,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 			rep.Probes.Banner = model.BannerResult{Attempted: false, SkippedReason: directSkipReason}
 		} else {
 			rep.Probes.Banner = probe.ReadBanner(ctx, probe.TCPOptions{
-				Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout,
+				Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout, Lang: lang,
 			})
 		}
 	}
@@ -533,7 +569,8 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 			rep.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: directSkipReason}
 		} else {
 			rep.Probes.TLS = probe.ProbeTLS(ctx, probe.TLSOptions{
-				Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
+				Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout,
+				Insecure: opts.Insecure, Lang: lang,
 			})
 		}
 		// In a proxy-only environment the direct handshake can never work, so
@@ -541,13 +578,13 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		if proxyURL != "" && proxyTCPOK && !rep.Probes.TLS.OK {
 			viaProxyTLS := probe.ProbeTLS(ctx, probe.TLSOptions{
 				Host: t.Host, Port: t.Port, Timeout: opts.Timeout,
-				Proxy: proxyURL, Insecure: opts.Insecure,
+				Proxy: proxyURL, Insecure: opts.Insecure, Lang: lang,
 			})
 			viaProxyTLS.ViaProxy = proxyURL
 			rep.Probes.TLSViaProxy = &viaProxyTLS
 		}
 	} else {
-		rep.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: fmt.Sprintf("端口 %d 按明文处理（--tls 可强制）", t.Port)}
+		rep.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: i18n.T(lang, i18n.MsgSkipPlaintextPort, i18n.Vars{"port": t.Port})}
 	}
 
 	if wantHTTP(t, tlsWanted, opts) {
@@ -585,6 +622,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		rep.Probes.WS = probe.ProbeWS(ctx, probe.WSOptions{
 			Host: t.Host, Port: t.Port, Path: opts.WSPath, TLS: tlsWanted,
 			IP: primaryIP, Timeout: opts.Timeout, Proxy: proxyURL, Insecure: opts.Insecure,
+			Lang: lang,
 		})
 	}
 	if opts.SSE {
@@ -595,7 +633,7 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		u.Path = opts.SSEPath
 		rep.Probes.SSE = probe.ProbeSSE(ctx, probe.SSEOptions{
 			URL: u, Timeout: opts.Timeout, HoldFor: opts.Hold, Proxy: proxyURL,
-			IP: primaryIP, Insecure: opts.Insecure,
+			IP: primaryIP, Insecure: opts.Insecure, Lang: lang,
 		})
 	}
 
@@ -619,12 +657,14 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		EnableWS:       opts.WS,
 		EnableSSE:      opts.SSE,
 		TLSExpected:    tlsWanted,
+		Lang:           lang,
 	})
 	return attr, nil
 }
 
 func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Report, opts *Options) error {
 	collectEnvironment(ctx, col, rep)
+	lang := repLang(rep, opts)
 	// The env rules run in this mode too, so the proxy ports must be proven
 	// alive here as well — otherwise a root-owned listener would still be
 	// reported as a dead proxy.
@@ -638,13 +678,13 @@ func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Repo
 		if err != nil {
 			p.Err = err.Error()
 			rep.Process = p
-			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable})
+			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable, Lang: lang})
 			return nil
 		}
 		if len(pids) == 0 {
-			p.Err = fmt.Sprintf("没有找到命令行包含 %q 的进程", opts.Proc)
+			p.Err = i18n.T(lang, i18n.MsgErrProcNotFound, i18n.Vars{"name": opts.Proc})
 			rep.Process = p
-			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable})
+			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable, Lang: lang})
 			return nil
 		}
 		sort.Ints(pids)
@@ -669,9 +709,21 @@ func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Repo
 
 	// Give the process mode the same environment findings so the output is
 	// useful on its own.
-	rep.DNS = model.DNSResult{Skipped: true, SkippedReason: "进程模式不做解析"}
-	rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable})
+	rep.DNS = model.DNSResult{Skipped: true, SkippedReason: i18n.T(lang, i18n.MsgSkipProcModeNoDNS)}
+	rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable, Lang: lang})
 	return nil
+}
+
+// repLang resolves the language of a report under construction: the report's
+// own Lang wins (Diagnose stamps it), then the options, then the default.
+func repLang(rep *model.Report, opts *Options) i18n.Lang {
+	if rep != nil && rep.Lang != "" {
+		return i18n.OrDefault(i18n.Lang(rep.Lang))
+	}
+	if opts != nil && opts.Lang != "" {
+		return i18n.OrDefault(opts.Lang)
+	}
+	return i18n.Default
 }
 
 func mapInts(in []int) []string {
@@ -778,13 +830,16 @@ func probeBaseURL(t model.Target, tlsWanted bool) string {
 	return scheme + "://" + host + path
 }
 
-func dohEndpointFromURL(raw string) (probe.DoHEndpoint, error) {
+func dohEndpointFromURL(lang i18n.Lang, raw string) (probe.DoHEndpoint, error) {
+	lang = i18n.OrDefault(lang)
 	u, err := url.Parse(raw)
 	if err != nil {
-		return probe.DoHEndpoint{}, fmt.Errorf("无法解析 DoH 端点 %q: %w", raw, err)
+		return probe.DoHEndpoint{}, fmt.Errorf("%s", i18n.T(lang, i18n.MsgErrDoHParse, i18n.Vars{
+			"url": raw, "err": err.Error(),
+		}))
 	}
 	if u.Scheme != "https" {
-		return probe.DoHEndpoint{}, fmt.Errorf("DoH 端点必须是 https://，得到 %q", raw)
+		return probe.DoHEndpoint{}, fmt.Errorf("%s", i18n.T(lang, i18n.MsgErrDoHScheme, i18n.Vars{"url": raw}))
 	}
 	host := u.Hostname()
 	ep := probe.DoHEndpoint{Name: host, URL: raw, SNI: host}
@@ -796,7 +851,9 @@ func dohEndpointFromURL(raw string) (probe.DoHEndpoint, error) {
 	} else {
 		ips, err := net.LookupIP(host)
 		if err != nil || len(ips) == 0 {
-			return probe.DoHEndpoint{}, fmt.Errorf("无法解析 DoH 端点主机 %q: %v", host, err)
+			return probe.DoHEndpoint{}, fmt.Errorf("%s", i18n.T(lang, i18n.MsgErrDoHResolve, i18n.Vars{
+				"host": host, "err": errString(err),
+			}))
 		}
 		ep.DialIP = ips[0].String()
 	}
