@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -170,12 +171,62 @@ func queryUDP(ctx context.Context, server, host string, timeout time.Duration) m
 }
 
 func queryUDPOnce(ctx context.Context, server, host string, qtype uint16, timeout time.Duration) ([]string, int, error) {
+	ips, rcode, _, err := queryUDPWithTC(ctx, server, host, qtype, timeout)
+	return ips, rcode, err
+}
+
+// queryUDPWithTC performs one raw UDP query and reports whether the answer was
+// truncated (TC=1). A truncated UDP answer means the real answer did not fit in
+// 512 bytes, so it is re-queried over TCP 53 (2-byte big-endian length prefix)
+// before the (partial) UDP answer is used.
+func queryUDPWithTC(ctx context.Context, server, host string, qtype uint16, timeout time.Duration) ([]string, int, bool, error) {
 	addr := server
 	if !strings.Contains(addr, ":") {
 		addr = net.JoinHostPort(addr, "53")
 	}
 	d := net.Dialer{Timeout: timeout}
 	conn, err := d.DialContext(ctx, "udp", addr)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	q, err := BuildQuery(host, qtype, uint16(rand.Intn(1<<16)))
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if _, err := conn.Write(q); err != nil {
+		return nil, 0, false, err
+	}
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	msg, err := ParseMessage(buf[:n])
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if msg.TC {
+		ips, rcode, tcpErr := queryTCPOnce(ctx, server, host, qtype, timeout)
+		if tcpErr == nil {
+			return ips, rcode, true, nil
+		}
+		// Fall back to whatever the truncated UDP answer carried.
+	}
+	return msg.IPs(), msg.Rcode, msg.TC, nil
+}
+
+// queryTCPOnce performs one DNS query over TCP 53, framing the message with the
+// 2-byte big-endian length prefix RFC 1035 §4.2.2 requires.
+func queryTCPOnce(ctx context.Context, server, host string, qtype uint16, timeout time.Duration) ([]string, int, error) {
+	addr := server
+	if !strings.Contains(addr, ":") {
+		addr = net.JoinHostPort(addr, "53")
+	}
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -186,15 +237,25 @@ func queryUDPOnce(ctx context.Context, server, host string, qtype uint16, timeou
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := conn.Write(q); err != nil {
+	framed := make([]byte, 2, len(q)+2)
+	binary.BigEndian.PutUint16(framed, uint16(len(q)))
+	framed = append(framed, q...)
+	if _, err := conn.Write(framed); err != nil {
 		return nil, 0, err
 	}
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
 		return nil, 0, err
 	}
-	msg, err := ParseMessage(buf[:n])
+	n := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if n < 12 {
+		return nil, 0, ErrTruncated
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return nil, 0, err
+	}
+	msg, err := ParseMessage(buf)
 	if err != nil {
 		return nil, 0, err
 	}

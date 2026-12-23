@@ -154,28 +154,72 @@ func (l *linuxCollector) RouteTable(ctx context.Context) ([]RouteTableEntry, err
 	if err != nil {
 		return nil, err
 	}
+	return parseIPRouteTableAll(out), nil
+}
+
+// ipRouteTypeKeywords are the leading tokens `ip route` prints instead of a
+// destination when a route is not an ordinary unicast entry.
+var ipRouteTypeKeywords = map[string]bool{
+	"unicast": true, "local": true, "broadcast": true, "unreachable": true,
+	"prohibit": true, "blackhole": true, "throw": true, "nat": true,
+	"xresolve": true, "multicast": true, "anycast": true,
+}
+
+// parseIPRouteTableAll turns `ip route show table all` output into normalised
+// entries.
+//
+// The first token of a row is *not* always a destination: the `table local`
+// rows start with the route type (`local 127.0.0.1 dev lo ...`,
+// `broadcast 127.255.255.255 dev lo ...`). Treating that keyword as a
+// destination produced garbage entries that could not be parsed as a network,
+// so those rows are now skipped entirely — they are local plumbing, never a
+// route that can capture internet traffic.
+func parseIPRouteTableAll(out string) []RouteTableEntry {
 	var entries []RouteTableEntry
 	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
+		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if ipRouteTypeKeywords[f[0]] {
+			// `local` / `broadcast` rows only ever describe this host's own
+			// addresses; they are not routes towards anything.
+			switch f[0] {
+			case "local", "broadcast":
+				continue
+			}
+			f = f[1:]
+			if len(f) == 0 {
+				continue
+			}
+		}
 		e := RouteTableEntry{Destination: f[0]}
+		table := ""
 		for i := 0; i < len(f)-1; i++ {
 			switch f[i] {
 			case "via":
 				e.Gateway = f[i+1]
 			case "dev":
 				e.Interface = f[i+1]
+			case "table":
+				table = f[i+1]
 			}
+		}
+		if table == "local" {
+			// Everything in the `local` table describes this host's own
+			// addresses; it can never be a tunnel hijack candidate.
+			continue
 		}
 		hijack, prefix := netparse.IsTunnelHijackRoute(e.Destination, e.Gateway, e.Interface)
 		e.PrefixLen = prefix
 		e.CatchAll = hijack
 		entries = append(entries, e)
 	}
-	return entries, nil
+	return entries
 }
 
 // IPRules exposes `ip rule list` for the diagnose layer.

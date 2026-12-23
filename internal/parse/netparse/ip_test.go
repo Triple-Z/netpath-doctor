@@ -29,6 +29,9 @@ func TestClassify(t *testing.T) {
 		{"ipv6 documentation", "2001:db8::1", CatReserved},
 		{"ipv6 public", "2606:4700:4700::1111", CatPublic},
 		{"ipv6 link local", "fe80::1", CatLinkLoc},
+		{"mihomo ipv6 fake-ip", "fc00::1", CatFakeIP},
+		{"mihomo ipv6 fake-ip upper", "fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff", CatFakeIP},
+		{"sing-box ipv6 fake-ip", "fdfe:dcba:9876::1", CatFakeIP},
 		{"garbage", "not-an-ip", CatInvalid},
 	}
 	for _, tc := range tests {
@@ -297,5 +300,44 @@ func TestClassifyIPv4MappedIPv6(t *testing.T) {
 	ip := net.ParseIP("::ffff:198.18.0.1")
 	if got := Classify(ip); !got.IsFakeIP() {
 		t.Fatalf("IPv4-mapped fake-ip classified as %q", got.Category)
+	}
+}
+
+func TestBuiltinIPv6FakeIPRanges(t *testing.T) {
+	tests := []struct {
+		name string
+		ip   string
+		want bool
+	}{
+		{"mihomo default lower bound", "fc00::", true},
+		{"mihomo default upper bound", "fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"outside mihomo /18", "fc00:4000::1", false},
+		{"outside mihomo /18 high", "fc40::1", false},
+		{"sing-box default", "fdfe:dcba:9876::1", true},
+		{"sing-box outside /96", "fdfe:dcba:9877::1", false},
+		{"plain ULA is not fake-ip", "fd00::1", false},
+		{"real public v6", "2606:4700:4700::1111", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsFakeIPString(tc.ip); got != tc.want {
+				t.Fatalf("IsFakeIPString(%q) = %v, want %v (%s)", tc.ip, got, tc.want, ClassifyString(tc.ip).Reason)
+			}
+		})
+	}
+}
+
+func TestFakeIPRangesIncludeIPv6(t *testing.T) {
+	got := FakeIPRanges()
+	for _, want := range []string{"fc00::/18", "fdfe:dcba:9876::/96"} {
+		found := false
+		for _, r := range got {
+			if r == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("FakeIPRanges = %v, want it to contain %s", got, want)
+		}
 	}
 }

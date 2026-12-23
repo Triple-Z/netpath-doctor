@@ -18,6 +18,7 @@ import (
 
 	"github.com/Triple-Z/netpath-doctor/internal/diagnose"
 	"github.com/Triple-Z/netpath-doctor/internal/model"
+	"github.com/Triple-Z/netpath-doctor/internal/parse/linuxparse"
 	"github.com/Triple-Z/netpath-doctor/internal/parse/netparse"
 	"github.com/Triple-Z/netpath-doctor/internal/platform"
 	"github.com/Triple-Z/netpath-doctor/internal/probe"
@@ -323,6 +324,78 @@ func collectEnvironment(ctx context.Context, col platform.Collector, rep *model.
 	if ls, err := col.Listeners(ctx); err == nil {
 		rep.Listeners = ls
 	}
+	collectIPRules(ctx, col, rep)
+}
+
+// ipRulesCollector is implemented by the Linux collector only; other platforms
+// have no policy-routing concept, so the assertion simply yields nothing.
+type ipRulesCollector interface {
+	IPRules(ctx context.Context) []linuxparse.IPRule
+}
+
+// collectIPRules wires the (previously unused) `ip rule list` collector into
+// the report so the diagnose layer can explain policy routing.
+func collectIPRules(ctx context.Context, col platform.Collector, rep *model.Report) {
+	irc, ok := col.(ipRulesCollector)
+	if !ok {
+		return
+	}
+	for _, r := range irc.IPRules(ctx) {
+		rep.IPRules = append(rep.IPRules, model.IPRule{
+			Priority: r.Priority,
+			From:     r.From,
+			To:       r.To,
+			Table:    r.Table,
+			Action:   r.Action,
+			Raw:      r.Raw,
+		})
+	}
+}
+
+// proxyReachTimeout bounds the liveness dial against a configured environment
+// proxy. It must stay short: it only answers "is something listening on this
+// loopback port", which a root-owned listener answers in well under a
+// millisecond when it is alive.
+const proxyReachTimeout = 300 * time.Millisecond
+
+// probeProxyReachability dials every configured environment proxy endpoint once
+// and reports per port whether the TCP connect succeeded.
+//
+// A non-root `lsof` cannot see a root-owned listener (Surge / Clash Verge
+// Service Mode), so "lsof shows no listener" alone must never be enough to call
+// a proxy dead — the port has to be proven unreachable by an actual connect.
+func probeProxyReachability(ctx context.Context, env model.EnvProxy, timeout time.Duration) map[int]bool {
+	out := map[int]bool{}
+	seen := map[string]bool{}
+	for _, raw := range []string{env.HTTPProxy, env.HTTPSProxy, env.AllProxy} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		host, port := netparse.ProxyHostPort(raw)
+		if host == "" || port == 0 {
+			continue
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		if seen[addr] {
+			continue
+		}
+		seen[addr] = true
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		d := net.Dialer{Timeout: timeout}
+		conn, err := d.DialContext(cctx, "tcp", addr)
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			out[port] = true
+			continue
+		}
+		// Two endpoints can share a port; a single live one is enough to call
+		// the port reachable.
+		if _, ok := out[port]; !ok {
+			out[port] = false
+		}
+	}
+	return out
 }
 
 func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Report, opts *Options) (diagnose.Attribution, error) {
@@ -409,32 +482,65 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		primaryIP = traceIPs[0]
 	}
 
-	rep.Probes.TCP = append(rep.Probes.TCP, probe.DialTCP(ctx, probe.TCPOptions{
+	directTCP := probe.DialTCP(ctx, probe.TCPOptions{
 		Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout,
-	}))
+	})
+	rep.Probes.TCP = append(rep.Probes.TCP, directTCP)
 
 	proxyURL, proxyKey := rep.Env.Effective(schemeForProbe(t))
+	proxyTCPOK := false
 	if proxyURL != "" {
-		rep.Probes.TCP = append(rep.Probes.TCP, probe.DialTCP(ctx, probe.TCPOptions{
+		viaProxy := probe.DialTCP(ctx, probe.TCPOptions{
 			Host: t.Host, Port: t.Port, Timeout: opts.Timeout, Proxy: proxyURL,
-		}))
+		})
+		rep.Probes.TCP = append(rep.Probes.TCP, viaProxy)
+		proxyTCPOK = viaProxy.OK
 		_ = proxyKey
 	}
 
+	// Prove the proxy ports are alive: lsof run as a normal user cannot see a
+	// root-owned listener, so reachability must come from a real TCP connect.
+	proxyReachable := probeProxyReachability(ctx, rep.Env, proxyReachTimeout)
+	if proxyTCPOK {
+		if host, port := netparse.ProxyHostPort(proxyURL); host != "" && port != 0 {
+			proxyReachable[port] = true
+		}
+	}
+
+	// Once the direct TCP handshake has failed, every later direct probe would
+	// burn a full `--timeout` on a path we already know is dead (3 x 8s = 24s
+	// of waiting in a proxy-only environment). Short-circuit them instead.
+	directBlocked := !directTCP.OK
+	directSkipReason := fmt.Sprintf("直连 TCP 已失败（%s），跳过同样走直连的探测", directTCP.Err)
+
 	tlsWanted := wantTLS(t, opts)
 	if _, ok := probe.IsBannerPort(t.Port); ok && !tlsWanted {
-		rep.Probes.Banner = probe.ReadBanner(ctx, probe.TCPOptions{
-			Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout,
-		})
+		if directBlocked {
+			rep.Probes.Banner = model.BannerResult{Attempted: false, SkippedReason: directSkipReason}
+		} else {
+			rep.Probes.Banner = probe.ReadBanner(ctx, probe.TCPOptions{
+				Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout,
+			})
+		}
 	}
 
 	if tlsWanted {
-		rep.Probes.TLS = probe.ProbeTLS(ctx, probe.TLSOptions{
-			Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
-		})
-		if !rep.Probes.TLS.OK && rep.Probes.Banner.Attempted == false {
-			// Nothing else to say; the TLS failure is the finding.
-			_ = rep.Probes.TLS
+		if directBlocked {
+			rep.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: directSkipReason}
+		} else {
+			rep.Probes.TLS = probe.ProbeTLS(ctx, probe.TLSOptions{
+				Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
+			})
+		}
+		// In a proxy-only environment the direct handshake can never work, so
+		// take the certificate / MITM picture through the proxy instead.
+		if proxyURL != "" && proxyTCPOK && !rep.Probes.TLS.OK {
+			viaProxyTLS := probe.ProbeTLS(ctx, probe.TLSOptions{
+				Host: t.Host, Port: t.Port, Timeout: opts.Timeout,
+				Proxy: proxyURL, Insecure: opts.Insecure,
+			})
+			viaProxyTLS.ViaProxy = proxyURL
+			rep.Probes.TLSViaProxy = &viaProxyTLS
 		}
 	} else {
 		rep.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: fmt.Sprintf("端口 %d 按明文处理（--tls 可强制）", t.Port)}
@@ -442,15 +548,26 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 
 	if wantHTTP(t, tlsWanted, opts) {
 		base := probeBaseURL(t, tlsWanted)
-		rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
-			URL: base, Label: "h1-direct", Mode: "direct", NoHTTP2: true,
-			IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
-		}))
-		if tlsWanted {
+		if directBlocked {
+			rep.Probes.HTTP = append(rep.Probes.HTTP, model.HTTPResult{
+				Label: "h1-direct", Mode: "direct", SkippedReason: directSkipReason,
+			})
+			if tlsWanted {
+				rep.Probes.HTTP = append(rep.Probes.HTTP, model.HTTPResult{
+					Label: "h2-direct", Mode: "direct", SkippedReason: directSkipReason,
+				})
+			}
+		} else {
 			rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
-				URL: base, Label: "h2-direct", Mode: "direct", ForceH2: true,
+				URL: base, Label: "h1-direct", Mode: "direct", NoHTTP2: true,
 				IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
 			}))
+			if tlsWanted {
+				rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
+					URL: base, Label: "h2-direct", Mode: "direct", ForceH2: true,
+					IP: primaryIP, Timeout: opts.Timeout, Insecure: opts.Insecure,
+				}))
+			}
 		}
 		if proxyURL != "" {
 			rep.Probes.HTTP = append(rep.Probes.HTTP, probe.ProbeHTTP(ctx, probe.HTTPOptions{
@@ -490,19 +607,24 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		})
 	}
 	rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{
-		Report:      rep,
-		Attribution: attr,
-		RouteTable:  rows,
-		Services:    services,
-		EnableWS:    opts.WS,
-		EnableSSE:   opts.SSE,
-		TLSExpected: tlsWanted,
+		Report:         rep,
+		Attribution:    attr,
+		RouteTable:     rows,
+		ProxyReachable: proxyReachable,
+		Services:       services,
+		EnableWS:       opts.WS,
+		EnableSSE:      opts.SSE,
+		TLSExpected:    tlsWanted,
 	})
 	return attr, nil
 }
 
 func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Report, opts *Options) error {
 	collectEnvironment(ctx, col, rep)
+	// The env rules run in this mode too, so the proxy ports must be proven
+	// alive here as well — otherwise a root-owned listener would still be
+	// reported as a dead proxy.
+	proxyReachable := probeProxyReachability(ctx, rep.Env, proxyReachTimeout)
 	p := &model.ProcessInfo{Requested: opts.Proc}
 	if opts.PID != 0 {
 		p.Requested = strconv.Itoa(opts.PID)
@@ -512,13 +634,13 @@ func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Repo
 		if err != nil {
 			p.Err = err.Error()
 			rep.Process = p
-			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep})
+			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable})
 			return nil
 		}
 		if len(pids) == 0 {
 			p.Err = fmt.Sprintf("没有找到命令行包含 %q 的进程", opts.Proc)
 			rep.Process = p
-			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep})
+			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable})
 			return nil
 		}
 		sort.Ints(pids)
@@ -544,7 +666,7 @@ func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Repo
 	// Give the process mode the same environment findings so the output is
 	// useful on its own.
 	rep.DNS = model.DNSResult{Skipped: true, SkippedReason: "进程模式不做解析"}
-	rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep})
+	rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable})
 	return nil
 }
 
