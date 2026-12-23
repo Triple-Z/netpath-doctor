@@ -24,7 +24,7 @@ body:
     id: os
     attributes:
       label: 操作系统与架构
-      placeholder: "macOS 15.2 arm64 / Ubuntu 24.04 amd64 / Windows 11 amd64"
+      placeholder: "macOS 15.2 arm64 / Ubuntu 24.04 amd64"
     validations:
       required: true
 
