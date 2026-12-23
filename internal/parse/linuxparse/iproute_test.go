@@ -76,6 +76,17 @@ func TestParseIPRouteGetJSONCacheMTU(t *testing.T) {
 	}
 }
 
+func TestParseIPRouteGetJSONStringCache(t *testing.T) {
+	out := `[{"type":"local","dst":"127.0.0.1","dev":"lo","prefsrc":"127.0.0.1","flags":[],"uid":1001,"cache":["local"]}]`
+	r := ParseIPRouteGet(out, "127.0.0.1")
+	if r.Destination != "127.0.0.1" || r.Interface != "lo" {
+		t.Fatalf("JSON route with string cache wrong: %+v", r)
+	}
+	if !contains(r.Flags, "type=local") {
+		t.Fatalf("Flags = %v, want type=local", r.Flags)
+	}
+}
+
 func TestParseIPRouteGetJSONTypeAndTable(t *testing.T) {
 	out := `[{"dst":"default","dev":"tun0","type":"unicast","table":"100"}]`
 	r := ParseIPRouteGet(out, "1.0.0.0")

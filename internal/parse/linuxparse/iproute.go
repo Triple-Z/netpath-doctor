@@ -12,20 +12,18 @@ import (
 
 // ipRouteGetJSON is the shape of `ip -j route get <ip>`.
 type ipRouteGetJSON []struct {
-	Dst       string   `json:"dst"`
-	Gateway   string   `json:"gateway"`
-	Dev       string   `json:"dev"`
-	PreferSrc string   `json:"prefsrc"`
-	Flags     []string `json:"flags"`
-	MTU       int      `json:"mtu"`
-	Cache     []struct {
-		MTU int `json:"mtu"`
-	} `json:"cache"`
-	Protocol string `json:"protocol"`
-	Scope    string `json:"scope"`
-	Type     string `json:"type"`
-	UID      int    `json:"uid"`
-	Table    string `json:"table"`
+	Dst       string            `json:"dst"`
+	Gateway   string            `json:"gateway"`
+	Dev       string            `json:"dev"`
+	PreferSrc string            `json:"prefsrc"`
+	Flags     []string          `json:"flags"`
+	MTU       int               `json:"mtu"`
+	Cache     []json.RawMessage `json:"cache"`
+	Protocol  string            `json:"protocol"`
+	Scope     string            `json:"scope"`
+	Type      string            `json:"type"`
+	UID       int               `json:"uid"`
+	Table     string            `json:"table"`
 }
 
 // ParseIPRouteGet parses either the JSON (`ip -j route get`) or the textual
@@ -50,8 +48,16 @@ func ParseIPRouteGet(out, queried string) *model.Route {
 			r.Interface = e.Dev
 			r.Flags = e.Flags
 			r.MTU = e.MTU
-			if r.MTU == 0 && len(e.Cache) > 0 {
-				r.MTU = e.Cache[0].MTU
+			if r.MTU == 0 {
+				for _, raw := range e.Cache {
+					var entry struct {
+						MTU int `json:"mtu"`
+					}
+					if err := json.Unmarshal(raw, &entry); err == nil && entry.MTU > 0 {
+						r.MTU = entry.MTU
+						break
+					}
+				}
 			}
 			if e.Type != "" {
 				r.Flags = append(r.Flags, "type="+e.Type)
