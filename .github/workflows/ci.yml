@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race ./...
+
+      - name: Cross-compile static binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d "${RUNNER_TEMP:-/tmp}/netpath-doctor-build.XXXXXX")"
+          trap 'rm -rf "${out}"' EXIT
+          for goos in darwin linux; do
+            for goarch in amd64 arm64; do
+              echo "Building ${goos}/${goarch} with CGO_ENABLED=0"
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+                go build -trimpath -o "${out}/netpath-doctor-${goos}-${goarch}" ./cmd/netpath-doctor
+            done
+          done
