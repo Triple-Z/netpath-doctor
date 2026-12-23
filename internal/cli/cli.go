@@ -54,6 +54,7 @@ type Options struct {
 	ShowVersion bool
 	FakeIPRange string
 	MaxIPs      int
+	Redact      bool
 }
 
 // tlsPorts are the ports we assume speak TLS when no scheme is given.
@@ -86,6 +87,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "netpath-doctor:", err)
 		return 1
 	}
+
+	applyRedaction(report, &attr, opts)
 
 	if opts.JSON {
 		b, err := render.JSON(report, attr)
@@ -140,6 +143,7 @@ func parseFlags(args []string, stderr io.Writer) (*Options, error) {
 	fs.BoolVar(&o.ShowVersion, "version", false, "print the version and exit")
 	fs.StringVar(&o.FakeIPRange, "fakeip-range", "", "extra CIDR to treat as fake-IP (comma separated)")
 	fs.IntVar(&o.MaxIPs, "max-ips", 2, "how many resolved addresses to trace")
+	registerRedactFlags(fs, o)
 
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `netpath-doctor — 多代理共存下的 AI 工具链网络诊断器
