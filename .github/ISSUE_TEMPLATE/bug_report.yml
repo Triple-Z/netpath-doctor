@@ -1,0 +1,72 @@
+name: Bug Report / 问题报告
+description: 报告 NetPath-Doctor 的崩溃、诊断错误或异常行为
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!WARNING]
+        > **切勿粘贴包含真实密码、API Key、Cookie、代理凭据或内网隐私的原始日志。**
+        > 请先运行 `netpath-doctor --redact <target>` 或 `netpath-doctor --json --redact <target>`，确认敏感信息已脱敏后再粘贴诊断输出。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 运行 `netpath-doctor --version` 得到的输出
+      placeholder: "netpath-doctor 0.1.0 (darwin/arm64)"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统与架构
+      placeholder: "macOS 15.2 arm64 / Ubuntu 24.04 amd64 / Windows 11 amd64"
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: 复现命令
+      description: 请使用 `--redact` 运行，并移除命令中的敏感目标、凭据或内网主机名
+      placeholder: "netpath-doctor --redact example.com"
+    validations:
+      required: true
+
+  - type: textarea
+    id: redacted-output
+    attributes:
+      label: 脱敏后的诊断输出
+      description: 粘贴 `netpath-doctor --redact <target>` 或 `netpath-doctor --json --redact <target>` 的完整输出
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+      description: 你认为工具本应给出的诊断结论或行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 实际发生的错误、崩溃或错误诊断；请确保内容已经脱敏
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息
+      description: 代理/VPN 组合（如 Clash/Mihomo、Tailscale、Shadowrocket、企业 VPN）、复现频率、其他相关背景；请勿包含敏感信息
+      render: text
+    validations:
+      required: false
