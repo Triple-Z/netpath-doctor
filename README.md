@@ -79,10 +79,11 @@ NetPath-Doctor measures each layer instead and tells you which one to change.
 - **Two-layer privacy.** Credentials in proxy URLs, query parameters and
   process arguments are scrubbed from every report, always. `--redact`
   (alias `--share`) additionally pseudo-anonymises addresses, usernames, home
-  directories, MAC addresses and intranet domain suffixes into stable per-report
-  tokens (`<lan-ip#1>`, `<pub-ip#2>`, …) while keeping loopback, fake-IP and
-  public-resolver addresses verbatim — so the report is safe to paste into an
-  issue and still reads consistently.
+  directories, MAC addresses and private host names (split DNS, search domains,
+  `NO_PROXY`, proxies) into stable per-report tokens (`<lan-ip#1>`,
+  `<internal-domain#2>`, …) while keeping loopback, fake-IP and public-resolver
+  addresses verbatim — so the report can be shared in an issue and still reads
+  consistently.
 - **Bilingual, machine-readable.** `--lang en|zh`, `NETPATH_LANG`, or the
   system `LANG` / `LC_ALL` (English is the fallback). `--json` emits the whole
   report with stable field names, so an AI agent can run the diagnosis itself
@@ -179,12 +180,17 @@ fake-IP traffic (`PROC_TRAFFIC_FAKEIP`) without tracing a target.
 
 ```sh
 netpath-doctor --lang zh api.openai.com
-netpath-doctor --lang zh --redact api.openai.com   # safe to paste into an issue
+netpath-doctor --lang zh --redact api.openai.com   # for sharing in an issue
 netpath-doctor --json --redact api.openai.com      # same, for an agent
 ```
 
 `--redact` keeps the fake-IP evidence — that is the whole point of the report —
-and only pseudonymises addresses that identify you or your network.
+and only pseudonymises what identifies you or your network. The public target you
+asked about, well-known public services, product names and certificate
+organisation names stay readable, so skim the report before you post it.
+
+> **v0.1.0** could print split-DNS domains (such as a tailnet name) and some
+> private addresses with `--redact`. Upgrade to v0.1.1 or later before sharing.
 
 ## Supported Platforms
 

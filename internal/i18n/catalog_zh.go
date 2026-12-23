@@ -46,7 +46,7 @@ var zhCatalog = map[MsgID]string{
 	MsgFlagVersion:     "打印版本并退出",
 	MsgFlagFakeIPRange: "额外视为 fake-IP 的 CIDR（逗号分隔）",
 	MsgFlagMaxIPs:      "追踪多少个解析出的地址",
-	MsgFlagRedact:      "脱敏输出：抹除内网/公网 IP、用户名、家目录、MAC、启动参数与内网域名后缀，可安全分享",
+	MsgFlagRedact:      "脱敏输出：抹除内网/公网 IP、用户名、家目录、MAC、启动参数与私有主机名，便于分享",
 	MsgFlagShare:       "--redact 的别名",
 	MsgFlagLang:        "输出语言：en 或 zh（默认自动检测，兜底为 en）",
 

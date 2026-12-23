@@ -2,6 +2,8 @@ package cli
 
 import (
 	"flag"
+	"os"
+	"os/user"
 
 	"github.com/Triple-Z/netpath-doctor/internal/diagnose"
 	"github.com/Triple-Z/netpath-doctor/internal/i18n"
@@ -29,13 +31,20 @@ func applyRedaction(rep *model.Report, attr *diagnose.Attribution, opts *Options
 	share := opts != nil && opts.Redact
 	r := redact.New(share)
 	if attr != nil {
-		r.AddText(attr.Owner)
-		r.AddText(attr.Basis)
+		r.AddValue(attr)
+	}
+	if share {
+		if name, err := os.Hostname(); err == nil {
+			r.AddHost(name)
+		}
+		if u, err := user.Current(); err == nil {
+			r.AddUser(u.Username)
+			r.AddHome(u.HomeDir)
+		}
 	}
 	r.Apply(rep)
 	if attr != nil {
-		attr.Owner = r.Text(attr.Owner)
-		attr.Basis = r.Text(attr.Basis)
+		r.ApplyValue(attr)
 	}
 }
 

@@ -49,7 +49,7 @@ var enCatalog = map[MsgID]string{
 	MsgFlagVersion:     "print the version and exit",
 	MsgFlagFakeIPRange: "extra CIDR to treat as fake-IP (comma separated)",
 	MsgFlagMaxIPs:      "how many resolved addresses to trace",
-	MsgFlagRedact:      "share-safe output: scrub LAN/public IPs, usernames, home directories, MAC addresses, launch arguments and intranet domain suffixes",
+	MsgFlagRedact:      "share-safe output: scrub LAN/public IPs, usernames, home directories, MAC addresses, launch arguments and private host names",
 	MsgFlagShare:       "alias for --redact",
 	MsgFlagLang:        "output language: en or zh (default: auto-detect, falls back to en)",
 

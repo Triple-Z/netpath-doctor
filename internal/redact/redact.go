@@ -9,7 +9,9 @@
 //
 // Layer 2 — RedactForShare — runs on top of layer 1 when the user asks for a
 // shareable report (--redact / --share). It pseudo-anonymises addresses,
-// usernames, home directories, MAC addresses and intranet domain suffixes.
+// usernames, home directories, MAC addresses and host names. Every string of the
+// report is treated as sensitive except the enum-like fields in machineFields,
+// so a newly added field is redacted by default.
 //
 // Layer 2 deliberately keeps the diagnostic semantics intact:
 //
@@ -48,6 +50,8 @@ const (
 	Mask = "***"
 	// RedactedUser replaces an OS account name.
 	RedactedUser = "<redacted-user>"
+	// RedactedHost replaces the name of the local machine or a proxy hop.
+	RedactedHost = "<redacted-host>"
 	// RedactedMAC replaces a hardware address.
 	RedactedMAC = "<redacted-mac>"
 
@@ -72,11 +76,21 @@ var (
 
 	// colonMacRe / ciscoMacRe match a whole address span that is a hardware
 	// address rather than an IP literal.
-	colonMacRe = regexp.MustCompile(`^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$`)
+	colonMacRe = regexp.MustCompile(`^(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}$`)
 	ciscoMacRe = regexp.MustCompile(`^(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}$`)
 
+	// ifaceMacRe matches a Linux interface name derived from its MAC address.
+	ifaceMacRe = regexp.MustCompile(`\b(en|wl)x[0-9a-f]{12}\b`)
+
 	// homeRe matches a macOS / Linux home directory prefix.
-	homeRe = regexp.MustCompile(`/(?:Users|home)/[A-Za-z0-9._\-]+`)
+	homeRe = regexp.MustCompile("/(?:Users|home)/[^/\\s\"'<>:;,\\x60]+")
+
+	// ipv4Re finds an IPv4 literal glued to other address characters, such as
+	// the netstat "address.port" spelling.
+	ipv4Re = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`)
+
+	// tokenRe matches the placeholders written by this package.
+	tokenRe = regexp.MustCompile(`<[a-z]+-[a-z]+(?:#\d+)?>`)
 
 	// ipSpanRe matches any maximal run of characters that could belong to an
 	// IPv4 or IPv6 literal. Each span is then validated with net.ParseIP, so
@@ -173,44 +187,6 @@ var publicResolvers = map[string]bool{
 	"119.29.29.29":    true,
 }
 
-// internalSuffixes are the DNS suffixes that only ever exist inside a private
-// network.
-var internalSuffixes = []string{
-	".internal", ".local", ".lan", ".home", ".corp", ".intranet", ".private",
-	".localdomain", ".test", ".invalid", ".home.arpa", ".internal.corp",
-}
-
-// internalTLDs are the bare (single label) spellings of the suffixes above,
-// as macOS split-DNS configurations write them.
-var internalTLDs = map[string]bool{
-	"internal": true, "local": true, "lan": true, "home": true, "corp": true,
-	"intranet": true, "private": true, "localdomain": true, "test": true,
-	"invalid": true,
-}
-
-// corpLabels mark a domain as an enterprise-internal name even under a public
-// TLD (corp.example.com, vpn.acme.com, …).
-var corpLabels = map[string]bool{
-	"corp": true, "internal": true, "int": true, "intranet": true, "lan": true,
-	"vpn": true, "office": true, "private": true, "corpnet": true, "local": true,
-	"ad": true, "dc": true,
-}
-
-// publicSuffixes are treated as "not a private domain" when they appear on
-// their own.
-var publicSuffixes = map[string]bool{
-	"com": true, "net": true, "org": true, "edu": true, "gov": true, "mil": true,
-	"io": true, "dev": true, "app": true, "ai": true, "co": true, "cn": true,
-	"jp": true, "uk": true, "de": true, "fr": true, "ru": true, "info": true,
-	"biz": true, "me": true, "xyz": true, "top": true, "tech": true, "cloud": true,
-	"sh": true, "gg": true, "tv": true, "us": true, "au": true, "ca": true,
-	"in": true, "br": true, "it": true, "nl": true, "se": true, "ch": true,
-	"no": true, "fi": true, "pl": true, "kr": true, "tw": true, "hk": true,
-	"sg":    true,
-	"co.uk": true, "com.cn": true, "com.au": true, "co.jp": true, "com.hk": true,
-	"com.tw": true, "com.br": true, "co.in": true, "com.sg": true,
-}
-
 // systemAccounts are never rewritten inside free text: they are shared by every
 // machine and replacing them would mangle unrelated words.
 var systemAccounts = map[string]bool{
@@ -231,8 +207,10 @@ type Redactor struct {
 	users   []string
 	userSet map[string]bool
 
-	domains []string
-	domMap  map[string]string
+	hosts      hostNames
+	localHosts map[string]bool
+	homes      []string
+	folded     map[string]*regexp.Regexp
 
 	ipMap map[string]string
 	count map[bucket]int
@@ -246,9 +224,47 @@ func New(share bool) *Redactor {
 	return &Redactor{
 		share:   share,
 		userSet: map[string]bool{},
-		domMap:  map[string]string{},
-		ipMap:   map[string]string{},
-		count:   map[bucket]int{},
+		hosts: hostNames{
+			zones:  map[string]bool{},
+			single: map[string]bool{},
+			tokens: map[string]string{},
+		},
+		localHosts: map[string]bool{},
+		folded:     map[string]*regexp.Regexp{},
+		ipMap:      map[string]string{},
+		count:      map[bucket]int{},
+	}
+}
+
+// genericHosts are machine names that identify nobody and would mangle prose.
+var genericHosts = set("localhost localhost.localdomain mac macbook ubuntu debian fedora linux server desktop host proxy")
+
+// AddHost registers the name of the local machine.
+func (r *Redactor) AddHost(name string) {
+	name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	short, _, _ := strings.Cut(name, ".")
+	for _, n := range []string{name, short} {
+		if len(n) > 1 && !genericHosts[n] && !proseWords[n] && !isDigits(n) {
+			r.localHosts[n] = true
+		}
+	}
+}
+
+// AddUser registers the account running the tool ("DOMAIN\\name" is split).
+func (r *Redactor) AddUser(name string) {
+	for _, u := range strings.FieldsFunc(name, func(c rune) bool { return c == '\\' || c == '@' }) {
+		if u = strings.TrimSpace(u); u != "" && !r.userSet[u] {
+			r.userSet[u] = true
+			r.users = append(r.users, u)
+			sort.Strings(r.users)
+		}
+	}
+}
+
+// AddHome registers a home directory outside /Users and /home.
+func (r *Redactor) AddHome(dir string) {
+	if dir = strings.TrimRight(dir, "/"); strings.Count(dir, "/") > 1 {
+		r.homes = append(r.homes, dir)
 	}
 }
 
@@ -263,7 +279,10 @@ func (r *Redactor) AddText(s string) {
 
 // Prepare assigns the numbering for the texts registered with AddText without
 // touching a report. It is only needed when no report is passed to Apply.
-func (r *Redactor) Prepare() { r.assignIPs(r.extra) }
+func (r *Redactor) Prepare() {
+	r.collectHosts(nil, r.extra)
+	r.assignIPs(r.extra)
+}
 
 // Text applies the same redaction as Apply to a string registered with AddText
 // (or any standalone string).
@@ -295,8 +314,11 @@ func (r *Redactor) Apply(rep *model.Report) {
 	}
 
 	// ---- layer 2: share-safe output -------------------------------------
-	r.collectDomains(rep)
-	r.assignDomainNumbers()
+	var texts []string
+	collectStrings(root, &texts)
+	texts = append(texts, r.extra...)
+	r.collectHosts(rep, texts)
+	r.assignIPs(texts)
 
 	for i := range rep.Agents {
 		rep.Agents[i].Args = basenameOfArgs(rep.Agents[i].Args)
@@ -310,20 +332,16 @@ func (r *Redactor) Apply(rep *model.Report) {
 			rep.Process.Sockets[i].User = redactUserField(rep.Process.Sockets[i].User)
 		}
 	}
-	rep.Env.NoProxy = r.redactDomainList(rep.Env.NoProxy)
-	if rep.DNSConfig != nil {
-		for i := range rep.DNSConfig.Resolvers {
-			rep.DNSConfig.Resolvers[i].Domain = r.redactDomainEntry(rep.DNSConfig.Resolvers[i].Domain)
-		}
-	}
-
-	var texts []string
-	collectStrings(root, &texts)
-	texts = append(texts, r.extra...)
-	r.assignIPs(texts)
-
+	r.redactHostFields(rep)
 	walkStrings(root, r.shareText)
 }
+
+// ApplyValue redacts a structure that is rendered next to the report. Register
+// it with AddValue before Apply so that both share one numbering.
+func (r *Redactor) ApplyValue(ptr any) { walkStrings(reflect.ValueOf(ptr), r.Text) }
+
+// AddValue registers every string of a structure, like AddText.
+func (r *Redactor) AddValue(ptr any) { collectStrings(reflect.ValueOf(ptr), &r.extra) }
 
 // ------------------------------------------------------------- public API
 
@@ -341,7 +359,7 @@ func ScrubText(s string) string { return scrubCredentialsText(s) }
 func ShareText(s string) string {
 	r := New(true)
 	r.AddText(s)
-	r.assignIPs([]string{s})
+	r.Prepare()
 	return r.Text(s)
 }
 
@@ -468,86 +486,135 @@ func (r *Redactor) shareText(s string) string {
 		return s
 	}
 	s = dashedMacRe.ReplaceAllString(s, RedactedMAC)
+	s = ifaceMacRe.ReplaceAllString(s, "${1}x"+RedactedMAC)
+	for _, h := range r.homes {
+		s = strings.ReplaceAll(s, h, "~")
+	}
 	s = homeRe.ReplaceAllString(s, "~")
+	s = r.replaceHosts(s)
 	for _, u := range r.users {
-		if systemAccounts[strings.ToLower(u)] {
-			continue
-		}
-		s = replaceWord(s, u, RedactedUser)
-	}
-	for _, d := range r.domains {
-		if ph, ok := r.domMap[d]; ok {
-			s = replaceAllFold(s, d, ph)
+		if l := strings.ToLower(u); !systemAccounts[l] && !proseWords[l] {
+			s = r.replaceFold(s, u, RedactedUser, false)
 		}
 	}
-	return r.replaceIPs(s)
+	return outsideTokens(s, r.replaceIPs)
+}
+
+// outsideTokens applies fn to the parts of s that are not already placeholders,
+// so that one pass can never rewrite the output of another.
+func outsideTokens(s string, fn func(string) string) string {
+	var b strings.Builder
+	pos := 0
+	for _, m := range tokenRe.FindAllStringIndex(s, -1) {
+		b.WriteString(fn(s[pos:m[0]]))
+		b.WriteString(s[m[0]:m[1]])
+		pos = m[1]
+	}
+	b.WriteString(fn(s[pos:]))
+	return b.String()
+}
+
+// replaceFold replaces whole-word occurrences of word, ignoring case. An
+// underscore ends a word except in upper-case text, which keeps diagnosis codes
+// such as ENV_PROXY_NONE intact; hyphenIsWord also keeps "x-word" together.
+func (r *Redactor) replaceFold(s, word, repl string, hyphenIsWord bool) string {
+	re := r.folded[word]
+	if re == nil {
+		re = regexp.MustCompile(`(?i)` + regexp.QuoteMeta(word))
+		r.folded[word] = re
+	}
+	return outsideTokens(s, func(t string) string {
+		var b strings.Builder
+		pos := 0
+		for _, m := range re.FindAllStringIndex(t, -1) {
+			upper := t[m[0]:m[1]] == strings.ToUpper(t[m[0]:m[1]])
+			joins := func(i int) bool {
+				if i < 0 || i >= len(t) {
+					return false
+				}
+				c := t[i]
+				return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+					c == '_' && upper || c == '-' && hyphenIsWord
+			}
+			if joins(m[0]-1) || joins(m[1]) {
+				continue
+			}
+			b.WriteString(t[pos:m[0]])
+			b.WriteString(repl)
+			pos = m[1]
+		}
+		b.WriteString(t[pos:])
+		return b.String()
+	})
+}
+
+// replaceIPs rewrites every address-like span in the text: hardware addresses
+// become <redacted-mac> and IP literals become their per-report token.
+func (r *Redactor) replaceIPs(s string) string {
+	return ipSpanRe.ReplaceAllStringFunc(s, func(span string) string {
+		return rewriteSpan(span, func(ip net.IP, text string) string {
+			if ip == nil {
+				return RedactedMAC
+			}
+			if classifyIP(ip) == bucketKeep {
+				return text
+			}
+			if _, ok := r.ipMap[ip.String()]; !ok {
+				r.assignIPs([]string{ip.String()})
+			}
+			return r.ipMap[ip.String()]
+		})
+	})
 }
 
 func isMACLiteral(s string) bool {
 	return colonMacRe.MatchString(s) || ciscoMacRe.MatchString(s)
 }
 
-// replaceIPs rewrites every address-like span in the text: hardware addresses
-// become <redacted-mac> and IP literals become their per-report token.
-func (r *Redactor) replaceIPs(s string) string {
-	if s == "" {
-		return s
+// rewriteSpan finds the addresses inside a span of address characters and
+// replaces each with fn(ip, text); ip is nil for a hardware address. The span may
+// carry a prefix ("udp:"), a port and punctuation ("10.0.0.1:443: refused").
+func rewriteSpan(span string, fn func(ip net.IP, text string) string) string {
+	if ip := net.ParseIP(span); ip != nil {
+		return fn(ip, span)
 	}
-	return ipSpanRe.ReplaceAllStringFunc(s, r.mapSpan)
-}
-
-func (r *Redactor) mapSpan(span string) string {
-	if isMACLiteral(span) {
-		return RedactedMAC
-	}
-	if ip, suffix := splitSpan(span); ip != nil {
-		if ph, ok := r.ipMap[ip.String()]; ok {
-			return ph + suffix
+	// Hardware addresses next: "ac:00:11:22:33:44:55" must not be read as an
+	// address with a port.
+	body := strings.TrimRight(span, ":.")
+	for start := 0; ; {
+		if mac := body[start:]; isMACLiteral(mac) {
+			return span[:start] + fn(nil, mac) + span[len(body):]
 		}
-		return span
+		i := strings.IndexByte(body[start:], ':')
+		if i < 0 {
+			break
+		}
+		start += i + 1
 	}
-	// A hardware address or an IP literal glued to a prefix that happens to be
-	// hex ("MAC:aa:bb:cc:dd:ee:ff"): peel leading colon groups until
-	// something parses.
-	rest := span
-	for {
+	for start := 0; ; {
+		rest := span[start:]
+		trimmed := strings.TrimRight(rest, ":.")
+		candidates := []string{rest, strings.TrimSuffix(rest, ":"), trimmed}
+		if i := strings.LastIndexByte(trimmed, ':'); i > 0 && isDigits(trimmed[i+1:]) {
+			candidates = append(candidates, trimmed[:i])
+		}
+		for _, c := range candidates {
+			if ip := net.ParseIP(c); ip != nil {
+				return span[:start] + fn(ip, c) + rest[len(c):]
+			}
+		}
 		i := strings.IndexByte(rest, ':')
 		if i < 0 {
-			return span
+			break
 		}
-		rest = rest[i+1:]
-		if isMACLiteral(rest) {
-			return span[:len(span)-len(rest)] + RedactedMAC
-		}
-		if ip, suffix := splitSpan(rest); ip != nil {
-			if ph, ok := r.ipMap[ip.String()]; ok {
-				return span[:len(span)-len(rest)] + ph + suffix
-			}
-			return span
-		}
+		start += i + 1
 	}
-}
-
-// splitSpan extracts the IP literal out of a candidate span, returning the
-// trailing text (":port", trailing dots) that must be preserved.
-func splitSpan(span string) (net.IP, string) {
-	if ip := net.ParseIP(span); ip != nil {
-		return ip, ""
-	}
-	if t := strings.TrimRight(span, "."); t != span {
-		if ip := net.ParseIP(t); ip != nil {
-			return ip, span[len(t):]
+	return ipv4Re.ReplaceAllStringFunc(span, func(m string) string {
+		if ip := net.ParseIP(m); ip != nil {
+			return fn(ip, m)
 		}
-	}
-	if i := strings.LastIndex(span, ":"); i > 0 {
-		host, port := span[:i], span[i+1:]
-		if isDigits(port) {
-			if ip := net.ParseIP(host); ip != nil {
-				return ip, ":" + port
-			}
-		}
-	}
-	return nil, ""
+		return m
+	})
 }
 
 func isDigits(s string) bool {
@@ -579,7 +646,8 @@ func classifyIP(ip net.IP) bucket {
 	if ip.IsLoopback() || ip.IsUnspecified() {
 		return bucketKeep
 	}
-	if publicResolvers[ip.String()] {
+	if publicResolvers[ip.String()] || ip.Equal(cgnatNets[0].IP) {
+		// 100.64.0.0 itself only ever names the RFC 6598 block.
 		return bucketKeep
 	}
 	if isPreserved(ip) {
@@ -617,15 +685,12 @@ func (r *Redactor) assignIPs(texts []string) {
 	found := map[string]bucket{}
 	for _, t := range texts {
 		for _, span := range ipSpanRe.FindAllString(t, -1) {
-			ip, _ := splitSpan(span)
-			if ip == nil {
-				continue
-			}
-			key := ip.String()
-			if _, ok := found[key]; ok {
-				continue
-			}
-			found[key] = classifyIP(ip)
+			rewriteSpan(span, func(ip net.IP, text string) string {
+				if ip != nil {
+					found[ip.String()] = classifyIP(ip)
+				}
+				return text
+			})
 		}
 	}
 	groups := map[bucket][]string{}
@@ -656,12 +721,9 @@ func (r *Redactor) assignIPs(texts []string) {
 
 func (r *Redactor) collectUsers(rep *model.Report) {
 	add := func(u string) {
-		u = strings.TrimSpace(u)
-		if u == "" || r.userSet[u] {
-			return
+		if u = strings.TrimSpace(u); u != RedactedUser {
+			r.AddUser(u)
 		}
-		r.userSet[u] = true
-		r.users = append(r.users, u)
 	}
 	for _, a := range rep.Agents {
 		add(a.User)
@@ -674,7 +736,6 @@ func (r *Redactor) collectUsers(rep *model.Report) {
 			add(s.User)
 		}
 	}
-	sort.Strings(r.users)
 }
 
 func redactUserField(u string) string {
@@ -682,137 +743,6 @@ func redactUserField(u string) string {
 		return u
 	}
 	return RedactedUser
-}
-
-// ------------------------------------------------------------------ domains
-
-func (r *Redactor) collectDomains(rep *model.Report) {
-	seen := map[string]bool{}
-	add := func(raw string, wildcard bool) {
-		d := normaliseDomain(raw)
-		if d == "" || seen[d] {
-			return
-		}
-		if !isInternalDomain(d, wildcard, rep) {
-			return
-		}
-		seen[d] = true
-		r.domains = append(r.domains, d)
-	}
-	for _, entry := range strings.Split(rep.Env.NoProxy, ",") {
-		trimmed := strings.TrimSpace(entry)
-		add(trimmed, strings.HasPrefix(trimmed, "*.") || strings.HasPrefix(trimmed, "."))
-	}
-	if rep.DNSConfig != nil {
-		for _, res := range rep.DNSConfig.Resolvers {
-			trimmed := strings.TrimSpace(res.Domain)
-			add(trimmed, strings.HasPrefix(trimmed, "*.") || strings.HasPrefix(trimmed, "."))
-		}
-	}
-	sort.Strings(r.domains)
-}
-
-func (r *Redactor) assignDomainNumbers() {
-	for i, d := range r.domains {
-		r.domMap[d] = domainPrefix + strconv.Itoa(i+1) + ">"
-	}
-}
-
-// normaliseDomain strips wildcard prefixes, ports and trailing dots and
-// lower-cases the result.
-func normaliseDomain(raw string) string {
-	d := strings.ToLower(strings.TrimSpace(raw))
-	d = strings.TrimPrefix(d, "*.")
-	d = strings.TrimPrefix(d, "*")
-	d = strings.TrimPrefix(d, ".")
-	d = strings.TrimSuffix(d, ".")
-	if i := strings.LastIndex(d, ":"); i > 0 && isDigits(d[i+1:]) {
-		d = d[:i]
-	}
-	return d
-}
-
-// isInternalDomain decides whether a NO_PROXY / split-DNS entry names a private
-// intranet suffix. The target domain itself and bare public suffixes are never
-// treated as private.
-func isInternalDomain(d string, wildcard bool, rep *model.Report) bool {
-	if d == "" || d == "*" || d == "localhost" {
-		return false
-	}
-	if net.ParseIP(d) != nil {
-		return false
-	}
-	if _, _, err := net.ParseCIDR(d); err == nil {
-		return false
-	}
-	if publicSuffixes[d] {
-		return false
-	}
-	if internalTLDs[d] {
-		return true
-	}
-	if len(strings.Split(d, ".")) == 1 {
-		// A single label is either a public suffix or a bare host name.
-		return false
-	}
-	for _, target := range []string{rep.Target.Host, rep.DNS.Host} {
-		t := strings.ToLower(strings.TrimSpace(target))
-		if t == "" {
-			continue
-		}
-		if d == t || strings.HasSuffix(d, "."+t) || strings.HasSuffix(t, "."+d) {
-			return false
-		}
-	}
-	for _, suffix := range internalSuffixes {
-		if strings.HasSuffix(d, suffix) {
-			return true
-		}
-	}
-	labels := strings.Split(d, ".")
-	for _, l := range labels {
-		if corpLabels[l] {
-			return true
-		}
-	}
-	// "*.corp.example.com" / ".internal.acme.com" style entries: a wildcard
-	// with three or more labels is an intranet name, not a public host.
-	return wildcard && len(labels) >= 3
-}
-
-func (r *Redactor) redactDomainList(list string) string {
-	if list == "" {
-		return list
-	}
-	parts := strings.Split(list, ",")
-	for i, p := range parts {
-		parts[i] = r.redactDomainEntry(p)
-	}
-	return strings.Join(parts, ",")
-}
-
-func (r *Redactor) redactDomainEntry(entry string) string {
-	trimmed := strings.TrimSpace(entry)
-	if trimmed == "" {
-		return entry
-	}
-	prefix := ""
-	body := trimmed
-	switch {
-	case strings.HasPrefix(body, "*."):
-		prefix, body = "*.", body[2:]
-	case strings.HasPrefix(body, "."):
-		prefix, body = ".", body[1:]
-	}
-	port := ""
-	if i := strings.LastIndex(body, ":"); i > 0 && isDigits(body[i+1:]) {
-		port, body = body[i:], body[:i]
-	}
-	key := normaliseDomain(body)
-	if ph, ok := r.domMap[key]; ok {
-		return prefix + ph + port
-	}
-	return entry
 }
 
 // ------------------------------------------------------------------ helpers
@@ -830,61 +760,15 @@ func basenameOfArgs(args string) string {
 	return base
 }
 
-// replaceWord replaces whole-word occurrences of word with repl.
-func replaceWord(s, word, repl string) string {
-	if word == "" || !strings.Contains(s, word) {
-		return s
-	}
-	var b strings.Builder
-	i := 0
-	for {
-		j := strings.Index(s[i:], word)
-		if j < 0 {
-			b.WriteString(s[i:])
-			return b.String()
-		}
-		j += i
-		if !wordBoundary(s, j, len(word)) {
-			b.WriteString(s[i : j+len(word)])
-			i = j + len(word)
-			continue
-		}
-		b.WriteString(s[i:j])
-		b.WriteString(repl)
-		i = j + len(word)
-	}
-}
-
-func wordBoundary(s string, start, n int) bool {
-	if start > 0 && isWordByte(s[start-1]) {
-		return false
-	}
-	if start+n < len(s) && isWordByte(s[start+n]) {
-		return false
-	}
-	return true
-}
-
-func isWordByte(c byte) bool {
-	switch {
-	case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
-		return true
-	case c == '_' || c == '-' || c == '.':
-		return true
-	}
-	return false
-}
-
-// replaceAllFold replaces every case-insensitive occurrence of sub.
-func replaceAllFold(s, sub, repl string) string {
-	if sub == "" || !strings.Contains(strings.ToLower(s), strings.ToLower(sub)) {
-		return s
-	}
-	re := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(sub))
-	return re.ReplaceAllString(s, repl)
-}
-
 // ----------------------------------------------------------- reflect walks
+
+// machineFields are enum-like fields that consumers match on. They only ever hold
+// constants of this program, never data from the machine or the network.
+var machineFields = set(`Report.Tool Report.Version Report.Platform Report.Mode Report.Lang
+	Finding.Severity Finding.Code Finding.Layer Target.Scheme EnvProxy.SetKeys Agent.Kind Interface.Kind
+	Socket.Proto Socket.Family Socket.State Listener.Proto DNSSource.Kind TCPResult.Mode TCPResult.ProxyKind
+	TLSResult.Version TLSResult.CipherSuite TLSResult.ALPN HTTPResult.Label HTTPResult.Mode HTTPResult.Proto
+	Attribution.Kind Attribution.Confidence`)
 
 var timeType = reflect.TypeOf(time.Time{})
 
@@ -911,6 +795,9 @@ func walkStrings(v reflect.Value, fn func(string) string) {
 		for i := 0; i < v.NumField(); i++ {
 			if v.Type().Field(i).PkgPath != "" {
 				continue // unexported
+			}
+			if machineFields[v.Type().Name()+"."+v.Type().Field(i).Name] {
+				continue
 			}
 			f := v.Field(i)
 			if !f.CanSet() {
@@ -959,6 +846,9 @@ func collectStrings(v reflect.Value, out *[]string) {
 		for i := 0; i < v.NumField(); i++ {
 			if v.Type().Field(i).PkgPath != "" {
 				continue // unexported
+			}
+			if machineFields[v.Type().Name()+"."+v.Type().Field(i).Name] {
+				continue
 			}
 			collectStrings(v.Field(i), out)
 		}

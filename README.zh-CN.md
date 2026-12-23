@@ -67,9 +67,9 @@ Tailscale、Clash/Mihomo 的 fake-IP TUN、会 MITM TLS 的企业 VPN、shell �
   `L7_SWALLOWED`；此外还会主动给出 `PORT_NONHTTP_ON_TUN` 预警，不必等超时。
 - **双层隐私保护。** 代理 URL、Query 参数与进程启动参数里的凭据，在任何输出中
   都会被常驻抹除。`--redact`（别名 `--share`）在此之上把地址、用户名、家目录、
-  MAC 与内网域名后缀替换成报告内一致编号的伪匿名占位符（`<lan-ip#1>`、
-  `<pub-ip#2>`……），同时保留回环、fake-IP 与公共解析器地址原文——既能安全贴进
-  Issue，又不损失排障证据。
+  MAC 与私有主机名（split-DNS、搜索域、`NO_PROXY`、代理地址）替换成报告内一致
+  编号的伪匿名占位符（`<lan-ip#1>`、`<internal-domain#2>`……），同时保留回环、
+  fake-IP 与公共解析器地址原文——便于贴进 Issue，又不损失排障证据。
 - **原生中英双语、机器可读。** `--lang en|zh`、`NETPATH_LANG`，或跟随系统
   `LANG` / `LC_ALL`（英文兜底）。`--json` 输出字段稳定的完整报告，AI Agent 可以
   自己跑诊断并按结论行动。
@@ -160,12 +160,16 @@ netpath-doctor --proc claude
 
 ```sh
 netpath-doctor --lang zh api.openai.com
-netpath-doctor --lang zh --redact api.openai.com   # 可直接贴进 Issue
+netpath-doctor --lang zh --redact api.openai.com   # 用于贴进 Issue
 netpath-doctor --json --redact api.openai.com      # 同上，喂给 Agent
 ```
 
 `--redact` 会保留 fake-IP 证据——那正是这份报告的重点——只对能标识你或你所在网络
-的地址做伪匿名。
+的信息做伪匿名。你指定的公共目标、常见公共服务、产品名与证书里的组织名会保留，
+公开发布前请先快速检查一遍。
+
+> **v0.1.0** 的 `--redact` 可能输出 split-DNS 域名（例如 tailnet 名）和部分私有
+> 地址。分享报告前请升级到 v0.1.1 或更高版本。
 
 ## 支持平台
 

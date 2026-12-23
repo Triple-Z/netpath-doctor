@@ -134,7 +134,7 @@ netpath-doctor --proc <name>
 | `--fakeip-range <cidr>` | 追加自定义 fake-IP 段（逗号分隔） |
 | `--max-ips <n>` | 追踪多少个解析结果，默认 2 |
 | `--pid` / `--proc` | 进程模式：列出该进程的全部套接字并分类 |
-| `--redact` / `--share` | 分享安全输出：伪匿名化地址 / 用户名 / 家目录 / MAC / 内网域名后缀（见 §10） |
+| `--redact` / `--share` | 分享安全输出：伪匿名化地址 / 用户名 / 家目录 / MAC / 私有主机名（见 §10） |
 | `--lang en\|zh` | 输出语言；缺省按 `NETPATH_LANG` → `LANG`/`LC_ALL` → 英文兜底（见 §4.1） |
 | `--version` | 版本号 |
 
@@ -503,10 +503,17 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 
 - MAC 地址 → `<redacted-mac>`；家目录 `/Users/<name>`、`/home/<name>` → `~`
 - 操作系统用户名 → `<redacted-user>`（`root`/`nobody`/`www-data` 等系统账号除外）
-- 内网域名后缀（`.internal`/`.corp`/`.lan`/`vpn.*`… 以及 split-DNS 与 `NO_PROXY`
-  里的通配条目）→ `<internal-domain#N>`
+- 主机名 → `<internal-domain#N>`，**默认视为私有**：只有公共目标、常见公共服务与
+  标准 mDNS 区域保留。目标若是裸主机名、内网名或由 split-DNS 解析，同样视为私有。
+  按域名标签边界匹配，不做子串替换
+- 本机主机名，以及 `Via` / `X-Cache` 里的代理节点名 → `<redacted-host>`
 - IP 地址按类别替换成**报告内稳定编号**的占位符：RFC 1918 → `<lan-ip#N>`，
   RFC 6598 与 Tailscale IPv6 段 → `<cgnat-ip#N>`，其余公网地址 → `<pub-ip#N>`
+
+所有字符串字段默认都会脱敏，例外只有 `machineFields` 列出的枚举类字段（`code`、
+`severity`、`kind`……）：它们供程序匹配，且从不包含本机数据。
+`TestShareNoFieldLeaks` 会往其余每个字段填入私有值并检查两种输出，因此新增字段
+不会悄悄漏掉脱敏。
 
 第二层刻意保留了排障语义：回环、未指定地址、**fake-IP 段**（含用户用
 `--fakeip-range` 追加的段）与公共解析器地址原样输出——它们是本机合成出来的证据，
@@ -514,7 +521,7 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 所以「DNS 说 X、到 X 的路由走 Y」在脱敏后仍然读得通。
 
 出口网卡归属（`Attribution.Owner` / `Basis`）不在 `Report` 里，但会被渲染在同一屏
-上，因此通过 `Redactor.AddText` 注册到同一个 `Redactor`，保证编号与报告一致。
+上，因此通过 `Redactor.AddValue` 注册到同一个 `Redactor`，保证编号与报告一致。
 
 ---
 
@@ -542,4 +549,4 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 - macOS `lsof` 看不到 root 进程的监听端口，因此 `ENV_PROXY_DEAD` 依赖可见监听者 + TCP 探活结果共同判断（见 §6.8）
 - 网卡归属是启发式推断，不是内核级事实（v0.2 eBPF 解决）
 - 脱敏的第二层是伪匿名而非匿名：同一份报告内编号稳定，跨报告不可关联，但报告里
-  仍会暴露「有几个内网地址」「有几个公网地址」这类结构信息
+  仍会暴露「有几个内网地址」「有几个公网地址」这类结构信息，以及产品名与证书组织名

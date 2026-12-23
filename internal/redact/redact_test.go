@@ -392,15 +392,15 @@ func TestRedactForShareInternalDomains(t *testing.T) {
 	rep.Target.Host = "api.anthropic.com"
 	redact.RedactForShare(rep)
 
-	want := "localhost,127.0.0.1,.<internal-domain#1>,*.<internal-domain#2>,github.com,api.anthropic.com"
+	want := "localhost,127.0.0.1,.<internal-domain#1>,*.<internal-domain#3>,github.com,api.anthropic.com"
 	if rep.Env.NoProxy != want {
 		t.Fatalf("no_proxy\n got %q\nwant %q", rep.Env.NoProxy, want)
 	}
 	if rep.DNSConfig.Resolvers[0].Domain != "<internal-domain#1>" {
 		t.Errorf("split-DNS domain = %q, want the same token as no_proxy", rep.DNSConfig.Resolvers[0].Domain)
 	}
-	if rep.DNSConfig.Resolvers[1].Domain != "example.org" {
-		t.Errorf("public split-DNS domain must stay, got %q", rep.DNSConfig.Resolvers[1].Domain)
+	if rep.DNSConfig.Resolvers[1].Domain != "<internal-domain#2>" {
+		t.Errorf("a split-DNS domain is private whatever its spelling, got %q", rep.DNSConfig.Resolvers[1].Domain)
 	}
 	if rep.DNSConfig.Resolvers[0].Nameservers[0] != "<lan-ip#1>" {
 		t.Errorf("private nameserver = %q", rep.DNSConfig.Resolvers[0].Nameservers[0])

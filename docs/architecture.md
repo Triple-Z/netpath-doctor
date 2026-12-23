@@ -147,7 +147,7 @@ netpath-doctor --proc <name>
 | `--fakeip-range <cidr>` | register an extra fake-IP block (comma separated) |
 | `--max-ips <n>` | how many resolved addresses to trace, default 2 |
 | `--pid` / `--proc` | process mode: list and classify every socket of a process |
-| `--redact` / `--share` | share-safe output: pseudonymise addresses, usernames, home directories, MACs and intranet domain suffixes (§10) |
+| `--redact` / `--share` | share-safe output: pseudonymise addresses, usernames, home directories, MACs and private host names (§10) |
 | `--lang en\|zh` | output language; defaults to `NETPATH_LANG` → `LANG`/`LC_ALL` → English (§4.1) |
 | `--version` | print the version |
 
@@ -576,11 +576,21 @@ separately:
   `/home/<name>` → `~`
 - OS account names → `<redacted-user>` (system accounts such as `root`,
   `nobody` and `www-data` are left alone)
-- intranet domain suffixes (`.internal` / `.corp` / `.lan` / `vpn.*` … plus the
-  wildcard entries found in split-DNS and `NO_PROXY`) → `<internal-domain#N>`
+- host names → `<internal-domain#N>`, **fail-closed**: every name is private unless
+  it is the public target, a well-known public service or a standard mDNS zone.
+  A target that is a bare name, an internal name or served by split DNS is
+  private too. Names match on label boundaries, never as substrings
+- the local machine's name and proxy hops in `Via` / `X-Cache` →
+  `<redacted-host>`
 - IP addresses become **stably numbered per-report** placeholders by class:
   RFC 1918 → `<lan-ip#N>`, RFC 6598 and the Tailscale IPv6 block →
   `<cgnat-ip#N>`, every other public address → `<pub-ip#N>`
+
+Every string field is covered by default. The only exceptions are the enum-like
+fields listed in `machineFields` (`code`, `severity`, `kind`, …), which consumers
+match on and which never hold machine data. `TestShareNoFieldLeaks` puts private
+values into every other field and checks both output formats, so a new field
+cannot silently escape redaction.
 
 Layer 2 deliberately keeps the diagnostic semantics intact: loopback,
 unspecified, **fake-IP blocks** (including anything the user added with
@@ -592,7 +602,7 @@ correctly after redaction.
 
 The egress attribution (`Attribution.Owner` / `Basis`) lives outside the
 `Report` but is rendered next to it, so it is registered with the same
-`Redactor` through `Redactor.AddText` to keep the numbering consistent with the
+`Redactor` through `Redactor.AddValue` to keep the numbering consistent with the
 report.
 
 ---
@@ -628,4 +638,4 @@ report.
 - layer 2 redaction is pseudonymisation, not anonymisation: numbering is stable
   within one report and uncorrelatable across reports, but the report still
   reveals structural facts such as "how many intranet addresses" and "how many
-  public addresses"
+  public addresses", plus product names and certificate organisation names
