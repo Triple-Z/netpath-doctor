@@ -1,63 +1,221 @@
+English | [简体中文](README.zh-CN.md)
+
 # NetPath-Doctor
 
-多代理共存下的 AI 工具链网络诊断器（Go 单二进制 CLI）。
+[![CI](https://github.com/Triple-Z/netpath-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/Triple-Z/netpath-doctor/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/go-1.23-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](go.mod)
+[![License](https://img.shields.io/badge/license-MITNC-blue)](LICENSE)
 
-当一台机器上同时跑着 Clash/Mihomo（fake-ip TUN）、Tailscale、Shadowrocket、企业 VPN 时，
-「AI 工具链连不上」往往不是单纯的 DNS 问题。NetPath-Doctor 把整条链路画出来，
-并指出在哪一层被劫持、冲突或吞掉：
+Network path diagnosis for AI toolchains on a machine where several network
+agents are running at once.
 
-```
-[进程] → [环境变量代理] → [系统代理] → [DNS 解析链] → [路由命中] → [出口网卡 & 归属]
-      → [TCP 握手] → [应用层首包] → [TLS] → [HTTP/1.1 & HTTP/2] → [WebSocket] → [SSE]
-```
+NetPath-Doctor draws the whole path — process → environment proxy → system
+proxy → DNS → route → egress interface → TCP → application banner → TLS →
+HTTP/1.1 & HTTP/2 → WebSocket → SSE — and names the layer where it was
+hijacked, conflicted, or swallowed.
 
-## 快速开始
+![netpath-doctor github.com:22 — a fake-IP TUN swallowing SSH](docs/assets/demo-topology.svg)
+
+<sub>Output abridged. The run takes about 8 s, almost all of it waiting for an
+SSH banner that never arrives. Re-record it with
+[`docs/assets/demo.tape`](docs/assets/demo.tape).</sub>
+
+## Why
+
+Tailscale, a Clash/Mihomo fake-IP TUN, a corporate VPN that MITMs TLS, and
+`HTTP_PROXY` in your shell can all be live at the same time. On such a machine
+"the AI tool cannot connect" is almost never a plain DNS problem:
+
+| Symptom | What is actually happening |
+| --- | --- |
+| `git push` over SSH hangs, HTTPS to the same host is fine | The fake-IP TUN answered the SYN on `:22` locally and never forwarded a byte |
+| Claude Code / Codex / OpenCode / Cursor streams, then stalls | Something on the path buffers or truncates the SSE stream |
+| An MCP server over SSE or WebSocket connects, then goes quiet | The upgrade was accepted by a middlebox, or the stream is not being kept alive |
+| `curl` works, the IDE does not | Same host, different proxy source: `HTTP_PROXY` in the shell, system proxy in the GUI app |
+| Half the requests succeed, half time out | Split rules: some connections take the real IP, some take the fake IP |
+| TLS fails intermittently | A firewall or capture tool replaced the certificate |
+| A local MCP server is unreachable | `NO_PROXY` does not cover `localhost`, so the request went into the proxy |
+
+Every one of these is normally debugged by toggling proxies and guessing.
+NetPath-Doctor measures each layer instead and tells you which one to change.
+
+## Key Features
+
+- **One static binary, zero dependencies.** Go standard library only,
+  `CGO_ENABLED=0`, no runtime assets. Every collection step and probe is
+  read-only: it never writes a config file, never changes a route, never
+  touches a proxy setting, never restarts a process.
+- **Three-way DNS comparison.** The system resolver (what an ordinary
+  application sees), a raw UDP/53 query to every configured nameserver, and a
+  TLS-validated DoH reference answer whose transport is pinned to a literal IP
+  so a fake-IP TUN cannot forge it. The three answers together separate
+  "resolver misconfiguration" from "transparent interception on the network
+  path".
+- **Fake-IP, hijack and dual-stack detection.** Built-in ranges for the
+  fake-IP blocks proxy clients hand out — IPv4 `198.18.0.0/15`,
+  `198.18.0.0/16`, `240.0.0.0/4`, `192.0.0.0/24`, IPv6 `fc00::/18` (mihomo) and
+  `fdfe:dcba:9876::/96` (sing-box) — plus `--fakeip-range` for anything else.
+  Reports `DNS_FAKEIP`, `DNS_HIJACKED`, `DNS_UDP_INTERCEPTED` and
+  `DNS_DUALSTACK_SPLIT` (fake IPv4 next to a real public IPv6, where
+  IPv6-preferring clients silently bypass the TUN).
+- **Route and virtual-interface ownership.** macOS `utun*` with `route -n get`
+  and the full routing table, Linux `ip route`, `ip rule` policy routing,
+  `tun*` / `tailscale0` / `wg*` and sysfs interface classification. Combined
+  with the process list and macOS network services it names the daemon behind
+  the egress interface — Clash/Mihomo, Surge, sing-box, Tailscale, WireGuard,
+  OpenVPN, AnyConnect, GlobalProtect, FortiClient, Zscaler, Netskope, WARP,
+  ZeroTier, Shadowrocket, Xray/V2Ray, mitmproxy/Charles/Fiddler/Proxyman — with
+  a confidence level and the evidence it used.
+- **Layered protocol probes.** TCP (direct *and* through the environment
+  proxy, with HTTP `CONNECT` Basic auth and SOCKS5 RFC 1929 user/password) →
+  TLS (chain, issuer, MITM fingerprinting) → HTTP/1.1 and HTTP/2 → WebSocket
+  RFC 6455 upgrade → SSE keep-alive. `401`/`403` is reported as "path is fine,
+  you lack credentials" instead of a network fault.
+- **The classic TUN-swallow verdict.** On server-speaks-first ports (SSH, FTP,
+  SMTP, IMAP, MySQL, PostgreSQL, Redis, MongoDB, …) it reads the banner after
+  the handshake. TCP up, application layer silent → `L7_SWALLOWED`, with a
+  proactive `PORT_NONHTTP_ON_TUN` warning before you even wait for the timeout.
+- **Two-layer privacy.** Credentials in proxy URLs, query parameters and
+  process arguments are scrubbed from every report, always. `--redact`
+  (alias `--share`) additionally pseudo-anonymises addresses, usernames, home
+  directories, MAC addresses and intranet domain suffixes into stable per-report
+  tokens (`<lan-ip#1>`, `<pub-ip#2>`, …) while keeping loopback, fake-IP and
+  public-resolver addresses verbatim — so the report is safe to paste into an
+  issue and still reads consistently.
+- **Bilingual, machine-readable.** `--lang en|zh`, `NETPATH_LANG`, or the
+  system `LANG` / `LC_ALL` (English is the fallback). `--json` emits the whole
+  report with stable field names, so an AI agent can run the diagnosis itself
+  and act on the findings.
+
+## Installation
+
+### Prebuilt binaries
+
+Every release ships static binaries for `darwin` and `linux` on `amd64` and
+`arm64`, plus a `checksums.txt`:
 
 ```sh
-make build                                  # 输出 bin/netpath-doctor
-make install INSTALL_DIR=~/.local/bin       # 或默认装到 GOBIN / GOPATH/bin
+# pick the archive for your platform from
+# https://github.com/Triple-Z/netpath-doctor/releases
+tar -xzf netpath-doctor_<version>_<os>_<arch>.tar.gz
+install -m 0755 netpath-doctor ~/.local/bin/netpath-doctor
+```
 
-netpath-doctor api.anthropic.com            # AI API 链路
-netpath-doctor http://www.google.com        # 明文 HTTP 链路
-netpath-doctor github.com:22                # 非 HTTP 端口被 fake-ip TUN 吞掉的经典案例
-netpath-doctor --ws --sse https://api.openai.com/v1
-netpath-doctor --json api.anthropic.com     # 机器可读
-netpath-doctor --proc opencode              # 进程模式：列出该进程全部套接字并分类
+### go install
+
+```sh
+go install github.com/Triple-Z/netpath-doctor/cmd/netpath-doctor@latest
+```
+
+> **Note** — the module path is case-sensitive: keep `Triple-Z` exactly as
+> written, lower-case, matching the GitHub owner. `go install` will fail or
+> fetch the wrong module on any other spelling.
+
+### From source
+
+```sh
+git clone https://github.com/Triple-Z/netpath-doctor.git
+cd netpath-doctor
+make build                              # bin/netpath-doctor
+make install INSTALL_DIR=~/.local/bin   # or GOBIN / GOPATH/bin by default
+```
+
+## Quick Start
+
+```sh
+netpath-doctor api.anthropic.com        # AI API path, HTTPS by default
+netpath-doctor http://example.com       # plaintext HTTP path
+netpath-doctor github.com:22            # non-HTTP port behind a fake-IP TUN
+netpath-doctor --json api.openai.com    # machine-readable report
+netpath-doctor --proc opencode          # every socket of a running process
+```
+
+Run `netpath-doctor -h` for the full flag list: `--port`, `--path`,
+`--timeout`, `--ws` / `--ws-path`, `--sse` / `--sse-path` / `--sse-hold`,
+`--doh` / `--no-doh`, `--no-udp`, `--no-http`, `--tls` / `--no-tls`,
+`--insecure`, `--fakeip-range`, `--max-ips`, `--no-color`, `--lang`,
+`--redact` / `--share`, `--version`.
+
+## Real-World Examples
+
+**An AI API that streams and then stalls**
+
+```sh
+netpath-doctor api.anthropic.com --sse --sse-path /v1/messages
+netpath-doctor --ws --ws-path /realtime wss://api.example.com
+```
+
+The SSE probe holds the stream open for `--sse-hold` (2 s by default) and
+reports how many events arrived and whether the stream was still open; the
+WebSocket probe performs a real RFC 6455 upgrade and validates
+`Sec-WebSocket-Accept`. A path that dies mid-stream shows up as `SSE_FAIL` or
+`WS_FAIL` with the layer that broke.
+
+**SSH swallowed by a fake-IP TUN**
+
+```sh
+netpath-doctor github.com:22
+```
+
+`DNS_FAKEIP` + `TCP_ANSWERED_LOCALLY` + `L7_SWALLOWED` + `PORT_NONHTTP_ON_TUN`
+is the signature: the SYN was answered by the local TUN in under a millisecond
+and nothing ever came back. Confirm by comparing the same host on 443
+(`netpath-doctor github.com --port 443`); if HTTPS works, the TUN is eating the
+port and a `DIRECT` rule fixes it.
+
+**A process that is already stuck**
+
+```sh
 netpath-doctor --pid 20005
+netpath-doctor --proc claude
 ```
 
-## 特性
+Process mode lists every socket of the process, classifies each peer (fake-IP,
+Tailscale/CGNAT, loopback) and flags split paths (`PROC_SPLIT_PATH`) and
+fake-IP traffic (`PROC_TRAFFIC_FAKEIP`) without tracing a target.
 
-- **三路 DNS**：系统解析 / 裸 UDP:53 / TLS 校验的 DoH 参考答案，能区分「resolver 配置问题」与「网络层透明劫持」
-- **Fake-IP 识别**：`198.18.0.0/15` 等常见 fake-ip 段 + `--fakeip-range` 自定义段
-- **TUN 归属推断**：结合网卡地址、路由形态、`ps` 进程列表与 `networksetup` 服务名
-- **应用层首包探测**：TCP 成功但服务端沉默 → 直接判定「连接被 Fake-IP TUN 吞掉」
-- **代理冲突判定**：环境变量代理端口失联、代理地址本身是 fake-IP、双重代理、`NO_PROXY` 漏 localhost
-- **TLS MITM 判定**：证书 Issuer 特征串 + 自签名 + 未知 CA
-- **HTTP/1.1 & HTTP/2** 实测，401/403 正确判为「链路通、缺鉴权」
-- **WebSocket Upgrade**（RFC 6455 自实现）与 **SSE 流式保活** 探针
-- **跨平台抽象**：`darwin` + `linux` 通过 build tag 隔离，`GOOS=linux go build ./...` 零错误
-- **零第三方依赖**，全程只读，不修改任何系统设置
-
-## 支持平台
-
-| 平台 | 采集层 | 应用层探针 |
-| --- | --- | --- |
-| macOS | 完整（`scutil` / `route` / `ifconfig` / `netstat` / `lsof` / `dscacheutil` / `networksetup`） | 完整 |
-| Linux | 基础路由与网卡（`ip` / `resolvectl` / `sysfs` / `ss` / `/proc`） | 完整 |
-| 其它 | 返回明确错误 | 完整 |
-
-eBPF socket 级归因留给 v0.2，接口已在 `internal/platform/platform.go` 预留。
-
-## 文档
-
-- [架构设计](docs/architecture.md)
-
-## 开发
+**Switch language, share safely**
 
 ```sh
-go test -race ./...
-GOOS=linux  GOARCH=amd64 go build ./...
-GOOS=linux  GOARCH=arm64 go build ./...
-GOOS=darwin GOARCH=arm64 go build ./...
+netpath-doctor --lang zh api.openai.com
+netpath-doctor --lang zh --redact api.openai.com   # safe to paste into an issue
+netpath-doctor --json --redact api.openai.com      # same, for an agent
 ```
+
+`--redact` keeps the fake-IP evidence — that is the whole point of the report —
+and only pseudonymises addresses that identify you or your network.
+
+## Supported Platforms
+
+| Platform | Collection | Application-layer probes |
+| --- | --- | --- |
+| macOS | Full: `scutil`, `route`, `ifconfig`, `netstat`, `lsof`, `dscacheutil`, `networksetup`, `ps` | Full |
+| Linux | Routing and interfaces: `ip route`, `ip rule`, `resolvectl`, sysfs, `ss`, `/proc`, `ps` | Full |
+| Anything else | Explicit "unsupported" errors | Full |
+
+On an unsupported platform the OS collection returns clear errors and the DNS,
+TCP, TLS, HTTP, WebSocket and SSE probes still run, so you still get an
+application-layer verdict.
+
+## Documentation
+
+- [Architecture (English)](docs/architecture.md) · [架构设计（简体中文）](docs/architecture.zh-CN.md)
+- [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Terminal demo assets](docs/assets)
+
+## Roadmap
+
+- **v0.2 — Linux eBPF socket attribution.** Which process really holds a given
+  fake-IP connection, plus per-flow RTT and retransmits. The interface is
+  already reserved in `internal/platform`.
+- **`--preset ai`.** One command that runs the whole AI toolchain matrix
+  (Anthropic, OpenAI, GitHub, npm, PyPI, MCP endpoints) and prints a single
+  pass/fail table.
+- **Windows TUN collector.** WFP-based interface and route collection so the
+  same report works on Windows; the probes already do.
+
+## License
+
+[MITNC — MIT + NO CLAUDE License](LICENSE). Free to use, modify and
+redistribute, with one exclusion: see the `LICENSE` file for the exact terms.

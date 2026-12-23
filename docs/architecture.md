@@ -1,36 +1,44 @@
-# NetPath-Doctor 架构设计
+English | [简体中文](architecture.zh-CN.md)
 
-> 多代理共存下的 AI 工具链网络诊断器（Go 单二进制 CLI）
-> 版本：v0.1（MVP） · 平台：macOS 优先，Linux 基础路由
+# NetPath-Doctor Architecture
+
+> Network path diagnosis for AI toolchains on a machine with several network
+> agents at once (single static Go binary)
+> Version: v0.1 (MVP) · Platforms: macOS first, Linux routing baseline
 
 ---
 
-## 1. 要解决的问题
+## 1. The problem
 
-在一台同时跑着 Clash/Mihomo（fake-ip TUN）、Tailscale、Shadowrocket、企业 VPN 的机器上，
-「AI 工具链连不上」几乎从来不是单纯的 DNS 问题。典型症状：
+On a machine that runs Clash/Mihomo (fake-IP TUN), Tailscale, Shadowrocket and a
+corporate VPN at the same time, "the AI toolchain cannot connect" is almost
+never a plain DNS problem. Typical symptoms:
 
-| 症状 | 真实原因 |
+| Symptom | What is actually happening |
 | --- | --- |
-| `git push` 走 SSH 卡死，但同一域名 HTTPS 正常 | Fake-IP TUN 接管了 `:22`，代理只做了 TCP 应答，没有转发 |
-| 某进程一半请求正常、一半超时 | 分流规则不一致：部分连接走真实 IP，部分走 fake-IP |
-| API Key 报 401/403 | 链路其实是通的，缺的是鉴权 |
-| IDE Agent / MCP 长连接断流 | 代理缓冲了流式响应，或 WS Upgrade 被中间设备改写 |
-| 本地服务（MCP server）连不上 | `NO_PROXY` 没覆盖 `localhost`，请求被送进代理 |
-| TLS 偶发失败 | 企业防火墙 / 抓包工具替换了证书（MITM） |
+| `git push` over SSH hangs while HTTPS to the same host works | A fake-IP TUN took over `:22`; the proxy answered the TCP handshake and forwarded nothing |
+| Half the requests of a process succeed, half time out | Inconsistent split rules: some connections take the real IP, some the fake IP |
+| The API key returns 401/403 | The path is fine; what is missing is authentication |
+| An IDE agent / MCP long connection drops mid-stream | The proxy buffers the stream, or a middlebox rewrote the WebSocket upgrade |
+| A local service (MCP server) is unreachable | `NO_PROXY` does not cover `localhost`, so the request went into the proxy |
+| TLS fails intermittently | A corporate firewall or a capture tool replaced the certificate (MITM) |
 
-NetPath-Doctor 的目标：**把「进程 → 环境变量代理 → DNS → 路由 → 网卡 → TCP → 应用层首包 → TLS → HTTP/1.1 & HTTP/2 → WebSocket / SSE」这条链完整画出来，并指出在哪一层被劫持、冲突或吞掉。**
+The goal of NetPath-Doctor: **draw the whole chain — process → environment
+proxy → DNS → route → interface → TCP → application banner → TLS → HTTP/1.1 &
+HTTP/2 → WebSocket / SSE — and name the layer where it was hijacked,
+conflicted, or swallowed.**
 
-### 非目标（v0.1）
+### Non-goals (v0.1)
 
-- 不修改任何系统网络/代理设置（全部采集与探测都是只读的）
-- 不做 eBPF 内核态追踪（v0.2，接口已预留，见 §7）
-- 不做 Windows 采集（应用层探测仍可用）
-- 不做自动修复，只给可执行的排查结论
+- Never modify any system network or proxy setting (all collection and probing
+  is read-only)
+- No eBPF kernel tracing (v0.2, the interface is reserved — see §7)
+- No Windows collection (the application-layer probes still work)
+- No automatic repair — only actionable conclusions
 
 ---
 
-## 2. 总体分层
+## 2. Layering
 
 ```
                          ┌──────────────────────────────┐
@@ -39,69 +47,83 @@ NetPath-Doctor 的目标：**把「进程 → 环境变量代理 → DNS → 路
                                         │
                          ┌──────────────▼───────────────┐
                          │  internal/cli                │
-                         │  flags · target 归一化 · 编排 │
+                         │  flags · target · orchestration
                          └───┬────────┬────────┬────────┘
                              │        │        │
         ┌────────────────────▼──┐  ┌──▼────────┐  ┌▼──────────────────┐
         │ internal/platform     │  │ internal/ │  │ internal/render   │
-        │ (build-tag 隔离的     │  │ probe     │  │ 终端拓扑图 / JSON │
-        │  OS 采集器)           │  │ 分层探针  │  └────────▲──────────┘
-        └────────┬──────────────┘  └─────┬─────┘           │
-                 │                       │                 │
+        │ (build-tag isolated   │  │ probe     │  │ terminal topology │
+        │  OS collectors)       │  │ layered   │  │ / JSON            │
+        └────────┬──────────────┘  │ probes    │  └────────▲──────────┘
+                 │                 └─────┬─────┘           │
         ┌────────▼───────────────────────▼────────┐  ┌─────┴────────────┐
-        │ internal/parse/{netparse,darwinparse,     │  │ internal/diagnose│
-        │                    linuxparse}            │  │ 纯规则引擎       │
-        │ 纯解析器（无 build tag，任意平台可单测）   │  └──────────────────┘
-        └───────────────────────────────────────────┘
+        │ internal/parse/{netparse,darwinparse,    │  │ internal/diagnose│
+        │                    linuxparse}           │  │ pure rule engine │
+        │ pure parsers (no build tag, unit-testable│  └──────────────────┘
+        │ on any platform)                         │
+        └──────────────────────────────────────────┘
                                 │
                          ┌──────▼───────┐
                          │ internal/model│
-                         │ 平台无关数据结构│
+                         │ platform-free │
+                         │ data structs  │
                          └──────────────┘
 ```
 
-关键约束：
+Key constraints:
 
-- **`internal/parse/*` 不带 build tag**，全部是纯函数（输入字符串 → 结构体）。
-  因此 `go test ./...` 在 macOS 上就能覆盖 Linux 的 `ip route` / `ip rule` / `resolvectl` 解析。
-- **`internal/platform` 是唯一带 build tag 的采集层**，只负责「执行命令 + 调用解析器」。
-- **`internal/probe`、`internal/diagnose`、`internal/render` 完全平台无关**。
-- **零第三方依赖**（仅标准库），保证 `GOOS=linux go build ./...` 在任何机器上都干净通过。
+- **`internal/parse/*` carries no build tag** and is made of pure functions
+  (string in → struct out). `go test ./...` on macOS therefore covers the Linux
+  `ip route` / `ip rule` / `resolvectl` parsers too.
+- **`internal/platform` is the only build-tagged collection layer**; it only
+  runs commands and calls parsers.
+- **`internal/probe`, `internal/diagnose` and `internal/render` are completely
+  platform independent.**
+- **`internal/redact` redacts the `Report` right before rendering** (see §10)
+  and `internal/i18n` provides the zero-dependency bilingual catalogue (see
+  §4.1); neither pulls in a third-party package nor touches the network.
+- **Zero third-party dependencies** (standard library only), which keeps
+  `GOOS=linux go build ./...` clean on any machine.
 
 ---
 
-## 3. 目录结构
+## 3. Layout
 
 ```
-cmd/netpath-doctor/         main，只做 os.Exit(cli.Run(...))
+cmd/netpath-doctor/         main; nothing but os.Exit(cli.Run(...))
 internal/
-  model/report.go           Report / Finding / Target / DNSResult / ... 全部结构体
-  cli/cli.go                flag 解析、target 归一化、编排、进程模式
+  model/report.go           Report / Finding / Target / DNSResult / ... every struct
+  cli/cli.go                flag parsing, target normalisation, orchestration, process mode
   platform/
-    platform.go             Collector 接口 + EBPFCollector(v0.2 扩展点)
-    exec.go                 带超时的只读命令执行器
+    platform.go             Collector interface + EBPFCollector (v0.2 extension point)
+    exec.go                 read-only command runner with timeouts
     collector_darwin.go     //go:build darwin
     collector_linux.go      //go:build linux
     collector_other.go      //go:build !darwin && !linux
-    ebpf_linux.go           //go:build linux   （v0.2 桩）
+    ebpf_linux.go           //go:build linux   (v0.2 stub)
     ebpf_other.go           //go:build !linux
   parse/
-    netparse/               IP 分类(fake-ip/CGNAT/…)、代理环境、ps、lsof、路由语义
+    netparse/               IP classification (fake-ip/CGNAT/…), proxy env, ps, lsof, route semantics
     darwinparse/            scutil --dns / scutil --proxy / route -n get / ifconfig / netstat -rn / dscacheutil
-    linuxparse/             ip route get(JSON+文本) / ip rule / resolv.conf / resolvectl / sysfs / ss
+    linuxparse/             ip route get (JSON + text) / ip rule / resolv.conf / resolvectl / sysfs / ss
   probe/
-    dnsmsg.go               自带 DNS 报文编解码（避免引入第三方依赖）
-    dns.go                  system / raw UDP / DoH 三路解析 + 劫持判定
-    tcp.go                  TCP 握手、HTTP CONNECT / SOCKS5 代理拨号、Banner、WebSocket、SSE
-    http.go                 TLS 握手 + MITM 判定、HTTP/1.1 & HTTP/2
-  diagnose/rules.go         纯规则引擎（Report → Findings + Verdict）
-  render/                   终端拓扑图 + JSON
-docs/architecture.md        本文件
+    dnsmsg.go               hand-rolled DNS message codec (avoids a third-party dependency)
+    dns.go                  system / raw UDP / DoH three-way resolution + hijack detection
+    tcp.go                  TCP handshake, HTTP CONNECT / SOCKS5 proxy dialling, banner, WebSocket, SSE
+    http.go                 TLS handshake + MITM detection, HTTP/1.1 & HTTP/2
+  redact/redact.go          two-layer redaction: always-on credential scrubbing + --redact pseudonymisation (§10)
+  i18n/                     zero-dependency en/zh catalogue, --lang / NETPATH_LANG / LANG resolution (§4.1)
+  diagnose/rules.go         pure rule engine (Report → Findings + Verdict)
+  render/                   terminal topology + JSON
+docs/
+  architecture.md           this file
+  architecture.zh-CN.md     the same document in Simplified Chinese
+  assets/                   terminal demo SVG and VHS recording script
 ```
 
 ---
 
-## 4. CLI 设计
+## 4. CLI design
 
 ```
 netpath-doctor [flags] <domain | host:port | url>
@@ -109,41 +131,62 @@ netpath-doctor --pid <pid>
 netpath-doctor --proc <name>
 ```
 
-| Flag | 说明 |
+| Flag | Meaning |
 | --- | --- |
-| `--json` | 机器可读输出（含 `attribution` 块） |
-| `--no-color` | 关闭 ANSI 颜色（默认在 TTY 上开启） |
-| `--port <n>` | 目标端口；`host:port` / URL 里的端口优先 |
-| `--path <p>` | HTTP / WS / SSE 探测用的路径 |
-| `--timeout <d>` | 单层超时，默认 8s |
-| `--ws` / `--ws-path` | WebSocket Upgrade 探针 |
-| `--sse` / `--sse-path` / `--sse-hold` | SSE 流式保活探针 |
-| `--no-doh` / `--doh <url>` | 关闭 / 指定 DoH 参考解析器 |
-| `--no-udp` | 跳过对上游 nameserver 的裸 UDP 查询 |
-| `--no-http` / `--no-tls` / `--tls` | 手工控制应用层探测范围 |
-| `--insecure` | 探测时跳过证书校验（证书信息仍会输出） |
-| `--fakeip-range <cidr>` | 追加自定义 fake-IP 段（逗号分隔） |
-| `--max-ips <n>` | 追踪多少个解析结果，默认 2 |
-| `--pid` / `--proc` | 进程模式：列出该进程的全部套接字并分类 |
-| `--version` | 版本号 |
+| `--json` | machine-readable output (includes the `attribution` block) |
+| `--no-color` | disable ANSI colour (on by default on a TTY) |
+| `--port <n>` | target port; a port in `host:port` or the URL wins |
+| `--path <p>` | path used by the HTTP / WS / SSE probes |
+| `--timeout <d>` | per-layer timeout, default 8s |
+| `--ws` / `--ws-path` | WebSocket upgrade probe |
+| `--sse` / `--sse-path` / `--sse-hold` | SSE stream keep-alive probe |
+| `--no-doh` / `--doh <url>` | disable / override the DoH reference resolver |
+| `--no-udp` | skip the raw UDP queries to the upstream nameservers |
+| `--no-http` / `--no-tls` / `--tls` | manual control over the application-layer probe range |
+| `--insecure` | skip certificate verification while probing (certificate facts are still reported) |
+| `--fakeip-range <cidr>` | register an extra fake-IP block (comma separated) |
+| `--max-ips <n>` | how many resolved addresses to trace, default 2 |
+| `--pid` / `--proc` | process mode: list and classify every socket of a process |
+| `--redact` / `--share` | share-safe output: pseudonymise addresses, usernames, home directories, MACs and intranet domain suffixes (§10) |
+| `--lang en\|zh` | output language; defaults to `NETPATH_LANG` → `LANG`/`LC_ALL` → English (§4.1) |
+| `--version` | print the version |
 
-### Target 归一化
+### Target normalisation
 
-| 输入 | Host | Port | Scheme |
+| Input | Host | Port | Scheme |
 | --- | --- | --- | --- |
 | `api.anthropic.com` | api.anthropic.com | 443 | https |
 | `github.com:22` | github.com | 22 | tcp |
 | `https://api.openai.com/v1` | api.openai.com | 443 | https |
 | `http://example.com` | example.com | 80 | http |
-| `198.18.0.152` | 198.18.0.152 | 443 | https（IsIP=true，跳过 DNS） |
+| `198.18.0.152` | 198.18.0.152 | 443 | https (IsIP=true, DNS skipped) |
 | `[2001:db8::1]:443` | 2001:db8::1 | 443 | https |
 
-端口是否为 TLS 由 `tlsPorts = {443, 8443, 9443, 4443, 4433, 853, 993, 995, 465}` 推断，
-可用 `--tls` / `--no-tls` 强制覆盖。
+Whether a port speaks TLS is inferred from
+`tlsPorts = {443, 8443, 9443, 4443, 4433, 853, 993, 995, 465}` and can be
+overridden with `--tls` / `--no-tls`.
+
+### 4.1 Language selection (`internal/i18n`)
+
+`internal/i18n` is a standard-library-only catalogue (`en` / `zh`): no
+third-party i18n framework, no magic beyond a map lookup. The language is
+resolved with the following precedence — **the first recognisable value wins**:
+
+1. `--lang en|zh` (explicit, highest priority)
+2. `NETPATH_LANG` (`en` / `zh`; regional spellings such as `zh-CN` and `en_US`
+   are accepted)
+3. the system `LC_ALL`, then `LANG`
+4. fallback: English
+
+Any unrecognised value falls back to English — never an error, never
+half-translated output. In `--json` every field name and every `code` is a
+language-independent ASCII identifier; only `title` / `detail` / `action`
+follow the language, so a downstream agent can program against `code` instead
+of parsing prose.
 
 ---
 
-## 5. 平台抽象接口（`internal/platform`）
+## 5. Platform abstraction (`internal/platform`)
 
 ```go
 type Collector interface {
@@ -163,127 +206,210 @@ type Collector interface {
 }
 ```
 
-### 5.1 macOS（`collector_darwin.go`）
+### 5.1 macOS (`collector_darwin.go`)
 
-| 能力 | 命令 | 解析器 | 备注 |
+| Capability | Command | Parser | Notes |
 | --- | --- | --- | --- |
-| DNS 解析链 | `scutil --dns` | `darwinparse.ParseScutilDNS` | 区分全局 resolver 与 `for scoped queries` 段；解析 `if_index : 12 (en0)` |
-| 系统代理 | `scutil --proxy` | `darwinparse.ParseScutilProxy` | |
-| 路由命中 | `route -n get <ip>` | `darwinparse.ParseRouteGet` | `gateway` 可能缺失（on-link）；MTU 取自末尾统计行 |
-| 路由表 | `netstat -rn -f inet` | `darwinparse.ParseNetstatRoutes` | BSD classful 缩写：`1` = `1.0.0.0/8` |
-| 网卡 | `ifconfig [-a\|<iface>]` | `darwinparse.ParseIfconfig` | hex netmask → prefix；剥离 `%utun8` scope |
-| 系统解析 | `dscacheutil -q host -a name <h>` | `darwinparse.ParseDscacheutilHost` | 走 mDNSResponder，与普通应用一致；失败回退 `net.LookupIP` |
-| 进程扫描 | `ps -Ao pid,ppid,user,comm,args` | `netparse.ParsePS` | 识别 mihomo/clash/surge/sing-box/tailscale/wireguard/openvpn/anyconnect/shadowrocket/xray/v2ray/zerotier/warp/抓包工具 |
-| 监听端口 | `lsof -nP -iTCP -sTCP:LISTEN` | `netparse.ParseLsofListeners` | |
-| 进程套接字 | `lsof -Pan -p <pid> -i` | `netparse.ParseLsofSockets` | **必须按 PID 二次过滤**：非 root 执行 `lsof -p <root-pid>` 时 macOS 会静默回退为「打印所有可见套接字」，工具会识别这种情况并报错而不是给出错误答案 |
-| 网络服务 | `networksetup -listallnetworkservices` | `darwinparse.ParseNetworkServices` | 能看到没有进程痕迹的 VPN（`Tailscale`、`Shadowrocket`） |
+| DNS chain | `scutil --dns` | `darwinparse.ParseScutilDNS` | separates the global resolver from the `for scoped queries` sections; parses `if_index : 12 (en0)` |
+| System proxy | `scutil --proxy` | `darwinparse.ParseScutilProxy` | |
+| Route hit | `route -n get <ip>` | `darwinparse.ParseRouteGet` | `gateway` may be absent (on-link); MTU comes from the trailing statistics line |
+| Routing table | `netstat -rn -f inet` | `darwinparse.ParseNetstatRoutes` | BSD classful shorthand: `1` = `1.0.0.0/8` |
+| Interfaces | `ifconfig [-a\|<iface>]` | `darwinparse.ParseIfconfig` | hex netmask → prefix; strips the `%utun8` scope |
+| System resolve | `dscacheutil -q host -a name <h>` | `darwinparse.ParseDscacheutilHost` | goes through mDNSResponder, exactly like an ordinary app; falls back to `net.LookupIP` |
+| Process scan | `ps -Ao pid,ppid,user,comm,args` | `netparse.ParsePS` | recognises mihomo/clash/surge/sing-box/tailscale/wireguard/openvpn/anyconnect/shadowrocket/xray/v2ray/zerotier/warp and capture tools |
+| Listening ports | `lsof -nP -iTCP -sTCP:LISTEN` | `netparse.ParseLsofListeners` | |
+| Process sockets | `lsof -Pan -p <pid> -i` | `netparse.ParseLsofSockets` | **must be filtered by PID a second time**: run as a non-root user against a root PID, macOS silently falls back to "print every visible socket"; the tool detects that case and reports an error instead of a wrong answer |
+| Network services | `networksetup -listallnetworkservices` | `darwinparse.ParseNetworkServices` | sees VPNs that leave no process trace (`Tailscale`, `Shadowrocket`) |
 
-**utun 归属推断**（macOS 没有可靠的 owner 字段，采用多信号融合）：
+**utun ownership inference** (macOS exposes no reliable owner field, so several
+signals are fused):
 
-1. 接口地址落在 `198.18.0.0/15` 或 `240.0.0.0/4` → `tun-fakeip`
-2. 接口地址落在 `100.64.0.0/10` 或含 `fd7a:115c:a1e0::/48` → `tailscale`
-3. 结合 `ps` 进程列表 + `networksetup` 服务名做交叉验证
-4. 多个候选时优先选 core 进程（命令行含 `-f <config>` 或路径含 `cores/`）
-5. 输出 `confidence`：唯一候选 → `high`；多候选 → `medium`；无候选 → `low`
+1. interface address inside `198.18.0.0/15` or `240.0.0.0/4` → `tun-fakeip`
+2. interface address inside `100.64.0.0/10` or containing `fd7a:115c:a1e0::/48` → `tailscale`
+3. cross-checked against the `ps` process list and the `networksetup` service names
+4. with several candidates, prefer the core process (command line containing
+   `-f <config>` or a path containing `cores/`)
+5. emit `confidence`: single candidate → `high`; several → `medium`; none → `low`
 
-### 5.2 Linux（`collector_linux.go`）
+### 5.2 Linux (`collector_linux.go`)
 
-| 能力 | 来源 | 解析器 |
+| Capability | Source | Parser |
 | --- | --- | --- |
-| DNS 解析链 | `resolvectl status`（优先）→ `/etc/resolv.conf` | `linuxparse.ParseResolvectl` / `ParseResolvConf` |
-| 路由命中 | `ip -j route get <ip>`（回退文本形式） | `linuxparse.ParseIPRouteGet` |
-| 策略路由 | `ip rule list` | `linuxparse.ParseIPRule` + `NonDefaultRules` |
-| 路由表 | `ip route show table all` | 直接归一化 |
-| 网卡 | `/sys/class/net/<name>/{operstate,type,mtu,address,wireguard}` + `net.Interface` | `linuxparse.ClassifySysfsIface` |
-| 进程套接字 | `ss -tunp`（回退 `/proc/<pid>/fd` + `/proc/net/{tcp,tcp6,udp,udp6}` inode 匹配） | `linuxparse.ParseSS` |
-| 进程扫描 | `ps -Ao pid,ppid,user,comm,args` | `netparse.ParsePS` |
+| DNS chain | `resolvectl status` (preferred) → `/etc/resolv.conf` | `linuxparse.ParseResolvectl` / `ParseResolvConf` |
+| Route hit | `ip -j route get <ip>` (text form as fallback) | `linuxparse.ParseIPRouteGet` |
+| Policy routing | `ip rule list` | `linuxparse.ParseIPRule` + `NonDefaultRules` |
+| Routing table | `ip route show table all` | normalised directly |
+| Interfaces | `/sys/class/net/<name>/{operstate,type,mtu,address,wireguard}` + `net.Interface` | `linuxparse.ClassifySysfsIface` |
+| Process sockets | `ss -tunp` (fallback: `/proc/<pid>/fd` + inode matching against `/proc/net/{tcp,tcp6,udp,udp6}`) | `linuxparse.ParseSS` |
+| Process scan | `ps -Ao pid,ppid,user,comm,args` | `netparse.ParsePS` |
 
-网卡类型区分：`tun`/`tap`/`tailscale0`/`wg0`（含 `wireguard` sysfs 目录）/`veth`/`docker0`/`cni0`/`virbr*`/`zt*`/物理口。
-`/proc/net/*` 的 hex 地址按 little-endian word 解码。
+Interface kinds: `tun` / `tap` / `tailscale0` / `wg0` (including a `wireguard`
+sysfs directory) / `veth` / `docker0` / `cni0` / `virbr*` / `zt*` / physical.
+The hex addresses in `/proc/net/*` are decoded as little-endian words.
 
-### 5.3 其它平台（`collector_other.go`）
+`ip rule` output is written into `Report.IPRules` (`model.IPRule`) by
+`cli.collectIPRules`, and the rule engine turns it into `POLICY_ROUTING` (see
+§8). The three rules every Linux host ships with (`local` / `main` / `default`
+at priorities 0 / 32766 / 32767) are treated as background noise by
+`stockIPRule`; only the remaining entries are explained — Tailscale uses its own
+table (52), Clash/mihomo redirects with an fwmark → TUN table. Policy routing
+is one of the strongest signals for "which client stole the traffic".
 
-返回 `unsupported` 采集器：所有 OS 查询返回明确错误，但 `internal/probe` 的
-DNS / TCP / TLS / HTTP / WS / SSE 探测照常工作，用户仍能得到应用层结论。
+### 5.3 Other platforms (`collector_other.go`)
+
+Returns an `unsupported` collector: every OS query fails with a clear error,
+while the DNS / TCP / TLS / HTTP / WS / SSE probes in `internal/probe` keep
+working, so the user still gets an application-layer verdict.
 
 ---
 
-## 6. 分层探针（`internal/probe`）
+## 6. Layered probes (`internal/probe`)
 
-### 6.1 DNS 三路解析
+### 6.1 Three-way DNS
 
-| 路径 | 实现 | 作用 |
+| Path | Implementation | Purpose |
 | --- | --- | --- |
-| `system` | 平台 `SystemResolve` | 「普通应用看到什么」 |
-| `udp:<ns>` | 自带 DNS 报文 + 裸 UDP:53 | 判断劫持在 resolver 配置还是在网络路径（fake-ip TUN 会透明拦截 UDP 53） |
-| `doh:<name>` | RFC 8484，`net/http` + 固定拨号 IP | **可信参考**：TLS 校验过，fake-ip TUN 无法伪造（除非装了 MITM CA） |
+| `system` | platform `SystemResolve` | "what an ordinary application sees" |
+| `udp:<ns>` | own DNS message codec + raw UDP:53 | tells whether the hijack is in the resolver configuration or on the network path (a fake-IP TUN transparently intercepts UDP 53) |
+| `doh:<name>` | RFC 8484, `net/http` + a pinned dial address | **trusted reference**: TLS-validated, so a fake-IP TUN cannot forge it (unless a MITM CA is installed) |
 
-DoH 传输层把 `DialContext` 钉死到字面 IP（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`），
-并用 `ServerName` 校验证书——否则在 fake-ip 环境下解析 DoH 域名本身就会拿到假地址，参考答案失去意义。
+The DoH transport pins `DialContext` to a literal IP (`1.1.1.1` / `8.8.8.8` /
+`9.9.9.9`) and validates the certificate against `ServerName` — otherwise
+resolving the DoH hostname under fake-IP would itself return a fake address and
+the reference answer would be worthless.
 
-**劫持判定**（`detectHijack`）：
+**Hijack detection** (`detectHijack`):
 
-- 系统解析落在 fake-IP 段 → `DNS_FAKEIP`
-- 系统解析是 fake-IP 且 DoH 参考是公网地址 → `DNS_HIJACKED`（critical）
-- 全部上游 nameserver 的裸 UDP 查询都返回 fake-IP → `DNS_UDP_INTERCEPTED`（劫持发生在网络层）
-- 系统与 DoH 都是公网但不同 → 仅提示（CDN 就近调度差异），不算劫持
+- the system answer falls in a fake-IP block → `DNS_FAKEIP`
+- the system answer is fake-IP while the DoH reference is a public address → `DNS_HIJACKED` (critical)
+- every upstream nameserver answers fake-IP over raw UDP → `DNS_UDP_INTERCEPTED` (the hijack happens at the network layer)
+- system and DoH are both public but differ → informational only (CDN
+  geo-steering), not a hijack
+
+**Fake-IP blocks** (`netparse.builtinFakeIPRanges`): IPv4 `198.18.0.0/15`,
+`198.18.0.0/16`, `240.0.0.0/4`, `192.0.0.0/24`; IPv6 `fc00::/18` (mihomo
+default) and `fdfe:dcba:9876::/96` (sing-box default). Without the two IPv6
+entries a dual-stack TUN answer looks like a real public IPv6 address and every
+fake-IP rule silently misfires. `--fakeip-range` registers extra blocks at
+runtime (`netparse.AddFakeIPRange`).
+
+**Dual-stack split** (`DNS_DUALSTACK_SPLIT`): when the A record is fake-IP and
+the AAAA record is a real public address, IPv6-preferring clients bypass the
+proxy TUN entirely and connect directly — which shows up as timeouts, blocked
+connections or an unexpected egress IP. This check is deliberately separate
+from the hijack check, because when both hold the remediation differs.
 
 ### 6.2 TCP
 
-- 直连：`net.Dialer` + 超时，记录耗时 / 本地地址 / 远端地址
-- 经代理：自实现 **HTTP CONNECT** 与 **SOCKS5**（无认证）握手，因此「直连 vs 环境变量代理」是可实测对比的两条真实链路
-- `LocalAgent`：远端是 fake-IP → 明确标注「SYN 由本机 TUN 应答，真实远端未验证」
+- Direct: `net.Dialer` + timeout, recording duration, local address and remote
+  address
+- Via proxy: hand-rolled **HTTP CONNECT** (including
+  `Proxy-Authorization: Basic`; a `407` is reported explicitly as "credentials
+  required") and **SOCKS5** (the greeting offers both "no authentication" and
+  RFC 1929 username/password and follows the server's choice), which is what
+  makes "direct vs environment proxy" two genuinely comparable real paths
+- `LocalAgent`: the peer is a fake-IP → explicitly flagged as "the SYN was
+  answered by the local TUN/proxy, the real remote is unverified"
 
-### 6.3 应用层首包（Banner）
+### 6.3 Application banner
 
-对 `{21,22,23,25,110,143,465,587,993,995,3306,5432,6379,27017}` 这类「服务端先发言」的端口，
-TCP 之后读首包。**TCP 成功但无任何应用层数据 = `L7_SWALLOWED`**，
-这正是 `github.com:22` 被 fake-ip TUN 吞掉的判定依据。
+For server-speaks-first ports — `{21,22,23,25,110,143,465,587,993,995,3306,
+5432,6379,27017}` — the first packet is read after the handshake. **Handshake
+succeeded but no application data at all = `L7_SWALLOWED`**, which is exactly
+how `github.com:22` swallowed by a fake-IP TUN is detected.
 
 ### 6.4 TLS
 
-- `tls.Client` + ALPN `["h2","http/1.1"]`
-- 记录版本 / 密码套件 / ALPN / 证书链长度 / Subject / Issuer / NotAfter
-- 手工 `x509.Verify`（`InsecureSkipVerify` + 显式 Verify），以便报告**具体失败原因**
-- **MITM 判定**：Issuer/Subject 命中 `mitmproxy` / `Charles` / `Fiddler` / `Proxyman` /
-  `Zscaler` / `Netskope` / `Palo Alto` / `Fortinet` / `Sophos` / `深信服` / `奇安信` … 等特征串，
-  或证书自签名，或 `UnknownAuthorityError`
+- `tls.Client` with ALPN `["h2","http/1.1"]`
+- records version, cipher suite, ALPN, chain length, subject, issuer, NotAfter
+- manual `x509.Verify` (`InsecureSkipVerify` + an explicit Verify) so the
+  **exact failure reason** can be reported
+- **MITM detection**: issuer/subject matching `mitmproxy` / `Charles` /
+  `Fiddler` / `Proxyman` / `Zscaler` / `Netskope` / `Palo Alto` / `Fortinet` /
+  `Sophos` / `Sangfor` / `QiAnXin` …, or a self-signed certificate, or
+  `UnknownAuthorityError`
 
 ### 6.5 HTTP/1.1 & HTTP/2
 
-- `h1-direct`（强制 `NextProtos=["http/1.1"]`）
-- `h2-direct`（`ForceAttemptHTTP2`），用 `resp.Proto` 确认是否真的协商到 h2
-- `h1-envproxy`（仅当环境变量代理存在），用于对比直连与代理的差异
-- 401/403 判为 **链路正常、缺鉴权**（`HTTP_AUTH_REQUIRED`，severity=ok），避免把鉴权问题误报成网络问题
+- `h1-direct` (forced `NextProtos=["http/1.1"]`)
+- `h2-direct` (`ForceAttemptHTTP2`), using `resp.Proto` to confirm h2 was really
+  negotiated
+- `h1-envproxy` (only when an environment proxy exists), to compare direct and
+  proxied behaviour
+- 401/403 are classified as **path fine, credentials missing**
+  (`HTTP_AUTH_REQUIRED`, severity=ok), so an auth problem is never reported as
+  a network problem
 
-### 6.6 WebSocket Upgrade
+### 6.6 WebSocket upgrade
 
-自实现 RFC 6455 握手（避免引入 `gorilla/websocket`）：
+Hand-rolled RFC 6455 handshake (avoids `gorilla/websocket`):
 
-- 发送 `Upgrade` / `Connection` / `Sec-WebSocket-Key` / `Sec-WebSocket-Version: 13`
-- 校验 `101` + `Sec-WebSocket-Accept == base64(sha1(key + GUID))`
-- 升级后 1.5s 内尝试读一帧
-- **ALPN 只报 `http/1.1`**：RFC 6455 升级走 HTTP/1.1，报 h2 会导致服务器用 HTTP/2 应答而我们发 HTTP/1.1 请求（该缺陷由单测 `TestProbeWS` 捕获并修复）
+- sends `Upgrade` / `Connection` / `Sec-WebSocket-Key` /
+  `Sec-WebSocket-Version: 13`
+- validates `101` and `Sec-WebSocket-Accept == base64(sha1(key + GUID))`
+- tries to read one frame within 1.5s after the upgrade
+- **ALPN advertises `http/1.1` only**: the RFC 6455 upgrade runs over HTTP/1.1,
+  and advertising h2 makes the server answer with HTTP/2 while we send an
+  HTTP/1.1 request (this defect was caught and fixed by the `TestProbeWS` unit
+  test)
 
-非 101 且状态为 401/403/404/426 → `WS_NOT_OFFERED`（链路通，只是该路径没有 WS）。
+A non-101 response with status 401/403/404/426 → `WS_NOT_OFFERED` (the path is
+up, that route simply has no WebSocket).
 
-### 6.7 SSE 流式保活
+### 6.7 SSE keep-alive
 
-`Accept: text/event-stream` 发 GET，检查：
+A GET with `Accept: text/event-stream`, checking:
 
-- 状态码与 `Content-Type`
-- 在 `--sse-hold`（默认 2s）窗口内收到的 `data:` / `event:` 行数量
-- 首事件延迟、流是否保持打开
+- status code and `Content-Type`
+- how many `data:` / `event:` lines arrive inside the `--sse-hold` window
+  (2s by default)
+- first-event latency and whether the stream stays open
 
-4xx → `SSE_NOT_OFFERED`（链路已打通）；200 但不是 event-stream 或无事件 → `SSE_FAIL`。
-用于定位 IDE Agent / MCP 长连接被代理缓冲或截断的问题。
+4xx → `SSE_NOT_OFFERED` (the path is up); 200 but not an event stream, or no
+events at all → `SSE_FAIL`. This is how "the IDE agent / MCP long connection is
+buffered or truncated by a proxy" is located.
+
+### 6.8 Two orchestration decisions (`internal/cli`)
+
+**A proxy port must be proven alive.** A non-root `lsof` cannot see a
+root-owned listener (Surge and Clash Verge's Service Mode both look like this),
+so "lsof shows no listener" must never on its own mean "the proxy is dead".
+`probeProxyReachability` opens a real TCP connection to every configured
+environment proxy endpoint with a fixed `proxyReachTimeout = 300ms` — it only
+answers "is something listening on this loopback port", and a live port answers
+in well under a millisecond. The result is handed to the rule engine as
+`map[port]bool`:
+
+- a visible listener exists → normal;
+- no visible listener but the TCP probe succeeded → `ENV_PROXY_ROOT_LISTENER`
+  (info, nothing to do);
+- no visible listener and the probe failed → `ENV_PROXY_DEAD` (critical).
+
+`--pid` / `--proc` mode runs the same probe, otherwise the very same root-owned
+listener would still be reported as a dead proxy there.
+
+**Once the direct path is dead, every later direct probe must short-circuit.**
+After a failed direct TCP handshake, all remaining direct probes (banner, TLS,
+HTTP/1.1, HTTP/2) would each burn a full `--timeout` (8s by default, 24s in
+total) on a path already known to be dead. The orchestrator marks them with a
+`SkippedReason` and skips them, and additionally:
+
+- if the environment-proxy chain works (proxy tunnel plus a successful proxied
+  TLS/HTTP probe), the direct failure yields `TCP_DIRECT_BLOCKED_PROXY_OK`
+  (info) instead of `TCP_FAIL` (critical) — a proxy-only egress environment
+  looks exactly like this and must not raise an alarm;
+- if direct is down but the proxy is usable, TLS is retried through the proxy
+  (`TLSViaProxy`) so the certificate and MITM picture is still available;
+- only when neither works does it fall through to `TCP_FAIL` / `TLS_FAIL` /
+  `HTTP_FAIL`.
 
 ---
 
-## 7. v0.2 扩展点：eBPF
+## 7. v0.2 extension point: eBPF
 
-`internal/platform/platform.go` 已定义接口，`ebpf_linux.go` 提供 v0.1 桩（`Available() == false`，
-所有方法返回 `ErrEBPFNotImplemented`）。
+The interface already exists in `internal/platform/platform.go`; `ebpf_linux.go`
+ships a v0.1 stub (`Available() == false`, every method returns
+`ErrEBPFNotImplemented`).
 
 ```go
 type EBPFCollector interface {
@@ -303,131 +429,203 @@ type Flow struct {
 }
 ```
 
-**为什么 v0.1 不接**：引入 `cilium/ebpf` 会让二进制依赖内核头文件/BTF，
-破坏「`GOOS=linux go build ./...` 在任何机器上零错误」这一硬约束。
-接口先落盘，v0.2 可在不改动 Collector 契约与渲染器的前提下补上
-「哪个进程真的持有某条 fake-ip 连接」「每条流的 RTT 与重传」这类 socket 级归因。
+**Why v0.1 does not wire it up**: `cilium/ebpf` would make the binary depend on
+kernel headers/BTF and break the hard constraint that
+`GOOS=linux go build ./...` succeeds on any machine. The interface lands first,
+so v0.2 can add socket-level attribution — "which process really holds this
+fake-IP connection", "RTT and retransmits per flow" — without touching the
+Collector contract or the renderer.
 
 ---
 
-## 8. 规则引擎（`internal/diagnose`）
+## 8. Rule engine (`internal/diagnose`)
 
-纯函数：`Analyze(Input{Report, Attribution, RouteTable, ...}) → ([]Finding, verdict)`。
+Pure function: `Analyze(Input{Report, Attribution, RouteTable, ...}) →
+([]Finding, verdict)`.
 
-Finding 结构：`Severity`（critical/warn/info/ok）+ `Code` + `Layer` + `Title` + `Detail` + `Action`。
-输出按 severity 稳定排序，并生成一句话 `Verdict`。
+A `Finding` is `Severity` (critical/warn/info/ok) + `Code` + `Layer` + `Title` +
+`Detail` + `Action`. Output is stably sorted by severity and ends with a
+one-line `Verdict`.
 
-| Layer | Code | 触发条件 |
+| Layer | Code | Trigger |
 | --- | --- | --- |
-| env | `ENV_PROXY_SET` / `ENV_PROXY_NONE` | 环境变量代理是否存在 |
-| env | `ENV_PROXY_DEAD` | 代理指向的本地端口无监听者（critical） |
-| env | `ENV_PROXY_FAKEIP` | 代理地址本身是 fake-IP（critical） |
-| env | `ENV_PROXY_NO_LOCALHOST_BYPASS` | `NO_PROXY` 未覆盖 localhost |
-| env | `ENV_AND_SYSTEM_PROXY` | 系统代理与环境变量代理同时生效 |
-| agents | `AGENTS_RUNNING` | 列出识别到的接管进程 |
-| agents | `MULTI_AGENT` | ≥2 类接管进程同时在线 |
-| route | `EGRESS_OWNER` | 出口网卡归属（daemon + pid + confidence + 依据） |
-| route | `ROUTE_CATCHALL_TUN` | 存在把公网地址空间指向隧道的聚合/默认路由 |
-| route | `ROUTE_GATEWAY_FAKEIP` | 下一跳网关在 fake-IP 段 |
-| route | `ROUTE_QUERY_FAILED` | 路由查询失败 |
-| route | `PORT_NONHTTP_ON_TUN` | 非 HTTP 端口正经由 fake-IP TUN（**主动预警**） |
-| dns | `DNS_FAKEIP` / `DNS_HIJACKED` / `DNS_UDP_INTERCEPTED` / `DNS_NO_REFERENCE` / `DNS_SKIPPED` | 见 §6.1 |
-| tcp | `TCP_FAIL` / `TCP_ANSWERED_LOCALLY` / `TCP_VIA_ENV_PROXY` | 见 §6.2 |
-| l7 | `L7_SWALLOWED` / `L7_BANNER_OK` / `L7_BANNER_FAIL` | 见 §6.3 |
-| tls | `TLS_OK` / `TLS_UNVERIFIED` / `TLS_MITM` / `TLS_FAIL` / `TLS_SKIPPED` | 见 §6.4 |
-| http | `HTTP_OK` / `HTTP_AUTH_REQUIRED` / `HTTP_4XX` / `HTTP_5XX` / `HTTP_FAIL` | 见 §6.5 |
-| ws | `WS_OK` / `WS_NOT_OFFERED` / `WS_FAIL` | 见 §6.6 |
-| sse | `SSE_OK` / `SSE_NOT_OFFERED` / `SSE_FAIL` | 见 §6.7 |
-| process | `PROC_TRAFFIC_FAKEIP` / `PROC_TRAFFIC_TAILSCALE` / `PROC_SPLIT_PATH` / `PROC_NO_SOCKETS` / `PROC_INSPECT_FAILED` | `--pid` / `--proc` 模式 |
+| env | `ENV_PROXY_SET` / `ENV_PROXY_NONE` | whether an environment proxy is configured |
+| env | `ENV_PROXY_ROOT_LISTENER` | no visible listener but the TCP liveness probe succeeded (info, §6.8) |
+| env | `ENV_PROXY_DEAD` | the proxy port has neither a visible listener nor a successful probe (critical) |
+| env | `ENV_PROXY_FAKEIP` | the proxy address itself is a fake-IP (critical) |
+| env | `ENV_PROXY_NO_LOCALHOST_BYPASS` | `NO_PROXY` does not cover localhost |
+| env | `ENV_AND_SYSTEM_PROXY` | system proxy and environment proxy are both active |
+| agents | `AGENTS_RUNNING` | list of the recognised takeover processes |
+| agents | `MULTI_AGENT` | ≥2 kinds of takeover process online at once |
+| route | `EGRESS_OWNER` | egress interface ownership (daemon + pid + confidence + basis) |
+| route | `ROUTE_CATCHALL_TUN` | an aggregate/default route points the public address space at a tunnel |
+| route | `ROUTE_GATEWAY_FAKEIP` | the next-hop gateway is inside a fake-IP block |
+| route | `ROUTE_QUERY_FAILED` | the route lookup failed |
+| route | `PORT_NONHTTP_ON_TUN` | a non-HTTP port is going through a fake-IP TUN (**proactive warning**) |
+| route | `POLICY_ROUTING` | non-default `ip rule` entries on Linux (§5.2) |
+| dns | `DNS_FAKEIP` / `DNS_HIJACKED` / `DNS_UDP_INTERCEPTED` / `DNS_DUALSTACK_SPLIT` / `DNS_NO_REFERENCE` / `DNS_SKIPPED` | see §6.1 |
+| tcp | `TCP_FAIL` / `TCP_ANSWERED_LOCALLY` / `TCP_VIA_ENV_PROXY` / `TCP_DIRECT_BLOCKED_PROXY_OK` | see §6.2, §6.8 |
+| l7 | `L7_SWALLOWED` / `L7_BANNER_OK` / `L7_BANNER_FAIL` / `L7_BANNER_SKIPPED` | see §6.3 |
+| tls | `TLS_OK` / `TLS_UNVERIFIED` / `TLS_MITM` / `TLS_FAIL` / `TLS_SKIPPED` / `TLS_DIRECT_BLOCKED_PROXY_OK` / `TLS_VIA_PROXY_FAIL` | see §6.4, §6.8 |
+| http | `HTTP_OK` / `HTTP_AUTH_REQUIRED` / `HTTP_4XX` / `HTTP_5XX` / `HTTP_FAIL` / `HTTP_SKIPPED` / `HTTP_DIRECT_BLOCKED_PROXY_OK` | see §6.5, §6.8 |
+| ws | `WS_OK` / `WS_NOT_OFFERED` / `WS_FAIL` | see §6.6 |
+| sse | `SSE_OK` / `SSE_NOT_OFFERED` / `SSE_FAIL` | see §6.7 |
+| process | `PROC_TRAFFIC_FAKEIP` / `PROC_TRAFFIC_TAILSCALE` / `PROC_SPLIT_PATH` / `PROC_NO_SOCKETS` / `PROC_INSPECT_FAILED` | `--pid` / `--proc` mode |
 
-### 路由语义（`netparse.IsTunnelHijackRoute`）
+### Route semantics (`netparse.IsTunnelHijackRoute`)
 
-一条路由表项算「隧道劫持」当且仅当：
+A routing-table entry counts as a tunnel hijack if and only if:
 
-1. 前缀长度 ≤ 12（代理客户端用 `/1`…`/12` 阶梯抢默认路由，而不是改 default）
-2. 该网段**不完全落在**保留块内（`0/8`、`10/8`、`100.64/10`、`127/8`、`169.254/16`、
-   `172.16/12`、`192.0.0/24`、`192.168/16`、`198.18/15`、`224/4`、`240/4`、`255.255.255.255/32`）
-   —— 这条规则把 `127`、`100.64/10`、`192.168.0` 正确排除
-3. 出接口是隧道设备（`utun*`/`tun*`/`tap*`/`ppp*`/`tailscale*`/`wg*`/`zt*`…），
-   或网关是 fake-IP / CGNAT 地址
+1. the prefix length is ≤ 12 (proxy clients grab the default route with a
+   `/1`…`/12` ladder instead of touching `default`)
+2. the block is **not entirely inside** a reserved block (`0/8`, `10/8`,
+   `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.0.0/24`, `192.168/16`,
+   `198.18/15`, `224/4`, `240/4`, `255.255.255.255/32`) — this rule correctly
+   excludes `127`, `100.64/10` and `192.168.0`
+3. the egress interface is a tunnel device (`utun*` / `tun*` / `tap*` / `ppp*` /
+   `tailscale*` / `wg*` / `zt*` …) or the gateway is a fake-IP / CGNAT address
 
-BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128.0.0.0`）
-由 `netparse.ParseBSDNetwork` 手工展开——`net.ParseIP("1")` 会失败，
-而这恰好是 mihomo 阶梯里最关键的那几条。
+The BSD `netstat` classful abbreviations (`1` means `1.0.0.0/8`, `128.0` means
+`128.0.0.0`) are expanded by hand in `netparse.ParseBSDNetwork` —
+`net.ParseIP("1")` fails, and these happen to be the most important entries in
+mihomo's ladder.
 
-### 网卡归属（`diagnose.AttributeInterface`）
+### Interface ownership (`diagnose.AttributeInterface`)
 
-见 §5.1。输出 `Attribution{Owner, Kind, PID, Confidence, Basis}`，
-`Basis` 会把「网卡名 + kind + 地址 + 网关 + 系统网络服务」这些证据原样打印出来，便于人工复核。
+See §5.1. It emits `Attribution{Owner, Kind, PID, Confidence, Basis}`; `Basis`
+prints the raw evidence (interface name + kind + address + gateway + system
+network service) so a human can double-check the inference.
 
 ---
 
-## 9. 渲染（`internal/render`）
+## 9. Rendering (`internal/render`)
 
-### 终端拓扑图
+### Terminal topology
 
-按链路顺序输出 13 个 section，section 之间用 `│` 连接，每条 item 带 `✓` / `✗` / `⚠` / `•` 标记：
+Thirteen sections in path order, connected by `│`, each item marked with
+`✓` / `✗` / `⚠` / `•`:
 
 ```
-[1]  进程 / Process
-[2]  环境变量代理 / Env Proxy
-[3]  系统代理 / System Proxy
-[4]  接管进程 / Agents
-[5]  DNS 解析链 / DNS
-[6]  路由命中 / Route
-[7]  出口网卡 / Interface
-[8]  TCP 三次握手 / TCP
-[9]  应用层首包 / Banner
-[10] TLS 握手 / TLS
+[1]  Process
+[2]  Env Proxy
+[3]  System Proxy
+[4]  Agents
+[5]  DNS
+[6]  Route
+[7]  Interface
+[8]  TCP
+[9]  Banner
+[10] TLS
 [11] HTTP/1.1 & HTTP/2
 [12] WebSocket Upgrade
-[13] SSE 流式保活
+[13] SSE
 
-诊断结论（按 severity 排序）
-总结
+Findings (sorted by severity)
+Verdict
 ```
 
-进程模式（`--pid` / `--proc`）只输出 [1]–[4]：没有目标可追踪，
-再画十一个空 section 只会淹没套接字列表。
+Process mode (`--pid` / `--proc`) prints only [1]–[4]: there is no target to
+trace, and eleven empty sections would only bury the socket list.
 
-颜色：critical=红、warn=黄、ok=绿、dim=灰；`--no-color` 或非 TTY 时自动关闭。
+Colour: critical=red, warn=yellow, ok=green, dim=grey; disabled automatically
+with `--no-color` or when stdout is not a TTY.
+
+Text follows the language selection of §4.1: section titles and the `title` /
+`detail` / `action` of a finding change with the language, `code` and every
+structured field do not.
 
 ### JSON
 
-`--json` 输出完整 `Report` + `attribution` 块，字段全部带 `json` tag，可直接喂给 CI / 其它 agent。
+`--json` emits the full `Report` plus the `attribution` block; every field has a
+`json` tag, so it can be fed straight to CI or to another agent.
 
 ---
 
-## 10. 隐私与安全
+## 10. Privacy and safety
 
-- **全程只读**：不写任何配置、不改路由、不改代理、不重启进程。
-- **不打印密钥**：`--json` 里不含任何 API Key、订阅链接或配置文件内容；
-  进程命令行只截取 `ps` 原始输出中的 `comm`/`args`（可能包含配置文件路径，但不含内容）。
-- **探测目标可预期**：只对用户指定的目标做 TCP/TLS/HTTP/WS/SSE 探测；
-  DoH 只连固定的三家公共解析器（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`），可用 `--no-doh` 关闭。
-- 外部命令全部带超时（默认 5s），任何挂起都不会卡住整份报告。
+- **Read-only throughout**: no config is written, no route changed, no proxy
+  setting touched, no process restarted.
+- **No secrets printed**: `--json` contains no API key, subscription URL or
+  configuration file content; process command lines only carry the `comm` /
+  `args` from `ps` (which may include a config *path*, never its content).
+- **Predictable probing targets**: TCP/TLS/HTTP/WS/SSE probes only touch the
+  target the user named; DoH only talks to three fixed public resolvers
+  (`1.1.1.1` / `8.8.8.8` / `9.9.9.9`) and can be turned off with `--no-doh`.
+- Every external command has a timeout (5s by default), so nothing that hangs
+  can stall the whole report.
+
+### 10.1 Two-layer redaction (`internal/redact`)
+
+Redaction runs **after every probe has finished and before rendering**, so the
+credentials the probes actually dialled with are never affected — and never
+survive into the report.
+
+**Layer 1 — credential scrubbing (always on, cannot be disabled).** `reflect`
+walks every string field of the `Report`, and `Agents[].Args` is handled
+separately:
+
+- URL userinfo → `***` (or `***:***`)
+- sensitive query parameters (`token` / `access_token` / `api_key` / `secret` /
+  `password` / `auth` / `sig` / `signature` and their compound spellings) → `***`
+- credential-looking command line values such as `--token xxx` /
+  `--api-key=xxx` → `***`
+
+**Layer 2 — share-safe output (`--redact` / `--share`).** On top of layer 1:
+
+- MAC addresses → `<redacted-mac>`; home directories `/Users/<name>` and
+  `/home/<name>` → `~`
+- OS account names → `<redacted-user>` (system accounts such as `root`,
+  `nobody` and `www-data` are left alone)
+- intranet domain suffixes (`.internal` / `.corp` / `.lan` / `vpn.*` … plus the
+  wildcard entries found in split-DNS and `NO_PROXY`) → `<internal-domain#N>`
+- IP addresses become **stably numbered per-report** placeholders by class:
+  RFC 1918 → `<lan-ip#N>`, RFC 6598 and the Tailscale IPv6 block →
+  `<cgnat-ip#N>`, every other public address → `<pub-ip#N>`
+
+Layer 2 deliberately keeps the diagnostic semantics intact: loopback,
+unspecified, **fake-IP blocks** (including anything the user added with
+`--fakeip-range`) and public resolver addresses are printed verbatim — they are
+locally synthesised evidence, they identify nobody, and they are the core of
+most findings. Every other address becomes a token that is consistent within
+one report, so "DNS said X, the route to X went through Y" still reads
+correctly after redaction.
+
+The egress attribution (`Attribution.Owner` / `Basis`) lives outside the
+`Report` but is rendered next to it, so it is registered with the same
+`Redactor` through `Redactor.AddText` to keep the numbering consistent with the
+report.
 
 ---
 
-## 11. 测试策略
+## 11. Testing strategy
 
-| 层 | 手段 |
+| Layer | Approach |
 | --- | --- |
-| 解析器 | 表驱动单测，fixture 格式参照真机 `scutil` / `route` / `ifconfig` / `netstat` / `lsof` / `ps` / `ip` / `ss` / `resolvectl` 输出，标识信息均为虚构 |
-| DNS 报文 | 自建 response 构造器覆盖 A / AAAA / CNAME / 名字压缩 / 压缩环 / 截断 / 各 RCODE |
-| 探针 | 本地 `net.Listen` + `httptest`（含自签 TLS、HTTP/2、WS echo、SSE 流）做端到端验证；含「TCP 应答后沉默」的吞连接复现 |
-| 规则引擎 | 逐条规则的 severity / code 断言 + `Analyze` 排序与 verdict |
-| 渲染 | 断言关键 section / 标记 / 无 ANSI（`--no-color`）/ JSON 可反序列化 |
-| 采集器 | 真机冒烟：所有方法必须在超时内返回；`ProcessSockets` 绝不能返回别的进程的套接字 |
-| 跨平台 | `GOOS=linux GOARCH=amd64|arm64`、`GOOS=darwin GOARCH=arm64|amd64`、`GOOS=windows` 均 `go build ./...` 零错误；`go test -race ./...` 全绿 |
+| Parsers | table-driven unit tests whose fixtures follow the shape of real `scutil` / `route` / `ifconfig` / `netstat` / `lsof` / `ps` / `ip` / `ss` / `resolvectl` output, with fictional identifying values |
+| DNS messages | a hand-built response constructor covering A / AAAA / CNAME / name compression / compression loops / truncation / every RCODE |
+| Probes | local `net.Listen` + `httptest` (self-signed TLS, HTTP/2, WS echo, SSE stream) for end-to-end verification, including a "TCP answered, then silence" swallowed-connection reproduction |
+| Rule engine | per-rule severity / code assertions plus `Analyze` ordering and verdict |
+| Rendering | assert key sections / markers / no ANSI (`--no-color`) / deserialisable JSON |
+| Redaction | table-driven tests: URL userinfo, sensitive query parameters, credential flags, MAC / home directory / username / intranet domains, IP classification and numbering stability, and that fake-IP plus public resolver addresses survive verbatim |
+| Bilingual | catalogue completeness (identical key sets for `en` / `zh`), language resolution precedence, unknown values falling back to English |
+| Collectors | live smoke tests: every method must return within its timeout; `ProcessSockets` must never return another process's sockets |
+| Cross-platform | `go build ./...` clean for `GOOS=linux GOARCH=amd64|arm64`, `GOOS=darwin GOARCH=arm64|amd64` and `GOOS=windows`; `go test -race ./...` green |
 
 ---
 
-## 12. 已知限制（v0.1）
+## 12. Known limitations (v0.1)
 
-- 裸 UDP DNS 只做 A/AAAA，不做 TCP 回退（`TC` 位）与 DNSSEC 校验
-- SOCKS5 代理拨号只支持无认证
-- DoH 只支持 GET（RFC 8484），不支持 POST
-- Linux 的 `resolvectl` 解析未覆盖 `DNSOverTLS` / `DNSSEC` 的全部字段
-- macOS `lsof` 看不到 root 进程的监听端口，因此 `ENV_PROXY_DEAD` 依赖可见监听者 + TCP 探测结果共同判断
-- 网卡归属是启发式推断，不是内核级事实（v0.2 eBPF 解决）
+- raw UDP DNS does A/AAAA only: no TCP fallback (the `TC` bit) and no DNSSEC
+  validation
+- DoH supports GET (RFC 8484) only, not POST
+- the Linux `resolvectl` parser does not cover every `DNSOverTLS` / `DNSSEC`
+  field
+- macOS `lsof` cannot see the listening ports of root processes, so
+  `ENV_PROXY_DEAD` is decided by the visible listeners *and* the TCP liveness
+  probe together (§6.8)
+- interface ownership is a heuristic inference, not a kernel-level fact (v0.2
+  eBPF resolves this)
+- layer 2 redaction is pseudonymisation, not anonymisation: numbering is stable
+  within one report and uncorrelatable across reports, but the report still
+  reveals structural facts such as "how many intranet addresses" and "how many
+  public addresses"

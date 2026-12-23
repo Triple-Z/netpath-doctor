@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="906" height="1368" viewBox="0 0 906 1368" role="img" aria-label="netpath-doctor github.com:22 — fake-IP TUN swallowing SSH">
+  <title>netpath-doctor github.com:22 — a Clash/Mihomo fake-IP TUN swallowing SSH</title>
+  <desc>Terminal transcript: DNS returns the fake-IP 198.18.0.152, the route leaves through the utun8 fake-IP TUN owned by Mihomo, the TCP handshake is answered locally and the application layer never speaks — reported as L7_SWALLOWED and PORT_NONHTTP_ON_TUN.</desc>
+  <defs>
+    <clipPath id="win"><rect x="0" y="0" width="906" height="1368" rx="12" ry="12"/></clipPath>
+  </defs>
+  <g clip-path="url(#win)">
+    <rect x="0" y="0" width="906" height="1368" fill="#0d1117"/>
+    <rect x="0" y="0" width="906" height="40" fill="#161b22"/>
+    <rect x="0" y="39" width="906" height="1" fill="#30363d"/>
+    <circle cx="22" cy="20" r="6" fill="#ff5f57"/>
+    <circle cx="42" cy="20" r="6" fill="#febc2e"/>
+    <circle cx="62" cy="20" r="6" fill="#28c840"/>
+    <text x="453" y="24" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace' font-size="12" fill="#8b949e">netpath-doctor — zsh — 106×64</text>
+    <rect x="12" y="939" width="882" height="124" rx="6" ry="6" fill="#ff7b72" fill-opacity="0.09"/>
+    <rect x="12" y="939" width="3" height="124" rx="1.5" ry="1.5" fill="#ff7b72"/>
+  </g>
+  <rect x="0.5" y="0.5" width="905" height="1367" rx="12" ry="12" fill="none" stroke="#30363d"/>
+  <g font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace' font-size="13" xml:space="preserve">
+    <text x="28.0" y="75" fill="#f0f6fc" font-weight="600">NetPath-Doctor&#160;0.1.0</text>
+    <text x="184.0" y="75" fill="#8b949e">&#160;&#160;·&#160;&#160;darwin/arm64&#160;&#160;·&#160;&#160;2026-12-23&#160;10:14:07</text>
+    <text x="28.0" y="95" fill="#f0f6fc" font-weight="600">Target&#160;&#160;</text>
+    <text x="90.4" y="95" fill="#c9d1d9">github.com:22</text>
+    <text x="28.0" y="135" fill="#58a6ff">[1]&#160;Process</text>
+    <text x="28.0" y="155" fill="#c9d1d9">&#160;&#160;&#160;&#160;└─&#160;</text>
+    <text x="82.6" y="155" fill="#8b949e">target&#160;mode&#160;is&#160;not&#160;bound&#160;to&#160;a&#160;process&#160;(use&#160;--pid&#160;/&#160;--proc&#160;to&#160;inspect&#160;one)</text>
+    <text x="28.0" y="175" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="195" fill="#58a6ff">[2]&#160;Env&#160;Proxy</text>
+    <text x="28.0" y="215" fill="#c9d1d9">&#160;&#160;&#160;&#160;└─&#160;</text>
+    <text x="82.6" y="215" fill="#56d364">HTTP_PROXY&#160;/&#160;HTTPS_PROXY&#160;/&#160;ALL_PROXY&#160;unset&#160;→&#160;the&#160;process&#160;connects&#160;directly</text>
+    <text x="28.0" y="235" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="255" fill="#58a6ff">[3]&#160;System&#160;Proxy</text>
+    <text x="28.0" y="275" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;HTTP&#160;&#160;→&#160;127.0.0.1:7890</text>
+    <text x="28.0" y="295" fill="#c9d1d9">&#160;&#160;&#160;&#160;└─&#160;HTTPS&#160;→&#160;127.0.0.1:7890</text>
+    <text x="28.0" y="315" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="335" fill="#58a6ff">[4]&#160;Agents</text>
+    <text x="28.0" y="355" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;Mihomo&#160;(pid&#160;41207)</text>
+    <text x="223.0" y="355" fill="#8b949e">&#160;&#160;kind=mihomo</text>
+    <text x="28.0" y="375" fill="#c9d1d9">&#160;&#160;&#160;&#160;└─&#160;Tailscale&#160;(pid&#160;1183)</text>
+    <text x="238.6" y="375" fill="#8b949e">&#160;&#160;kind=tailscale</text>
+    <text x="28.0" y="395" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="415" fill="#58a6ff">[5]&#160;DNS</text>
+    <text x="28.0" y="435" fill="#8b949e">&#160;&#160;&#160;&#160;├─&#160;upstream&#160;nameserver:&#160;198.18.0.2</text>
+    <text x="28.0" y="455" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;system&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
+    <text x="285.4" y="455" fill="#e3b341">198.18.0.152</text>
+    <text x="379.0" y="455" fill="#8b949e">&#160;&#160;&#160;3ms</text>
+    <text x="28.0" y="475" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;udp:198.18.0.2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
+    <text x="285.4" y="475" fill="#e3b341">198.18.0.152</text>
+    <text x="379.0" y="475" fill="#8b949e">&#160;&#160;&#160;2ms</text>
+    <text x="28.0" y="495" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;doh:cloudflare-dns.com&#160;&#160;&#160;&#160;</text>
+    <text x="285.4" y="495" fill="#c9d1d9">140.82.121.4</text>
+    <text x="379.0" y="495" fill="#8b949e">&#160;&#160;88ms</text>
+    <text x="28.0" y="515" fill="#e3b341">&#160;&#160;&#160;&#160;⚠&#160;FAKE-IP:&#160;198.18.0.152&#160;is&#160;inside&#160;198.18.0.0/15&#160;[Clash&#160;/&#160;Mihomo&#160;/&#160;Surge&#160;fake-ip-range]</text>
+    <text x="28.0" y="535" fill="#ff7b72">&#160;&#160;&#160;&#160;⚠&#160;HIJACK:&#160;the&#160;system&#160;resolver&#160;returned&#160;fake-IP&#160;198.18.0.152,&#160;doh:cloudflare-dns.com&#160;says&#160;140.82.121.4</text>
+    <text x="28.0" y="555" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="575" fill="#58a6ff">[6]&#160;Route</text>
+    <text x="28.0" y="595" fill="#8b949e">&#160;&#160;&#160;&#160;├─&#160;198.18.0.152&#160;→&#160;198.18.0.1</text>
+    <text x="28.0" y="615" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;destination&#160;198.18.0.0&#160;mask&#160;255.254.0.0&#160;(/15)</text>
+    <text x="28.0" y="635" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;gateway&#160;(on-link)</text>
+    <text x="28.0" y="655" fill="#c9d1d9">&#160;&#160;&#160;&#160;└─&#160;interface&#160;utun8</text>
+    <text x="199.6" y="655" fill="#8b949e">&#160;&#160;mtu&#160;9000&#160;flags&#160;UP,POINTOPOINT,RUNNING</text>
+    <text x="28.0" y="675" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="695" fill="#58a6ff">[7]&#160;Interface</text>
+    <text x="28.0" y="715" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;utun8&#160;kind=tun-fakeip&#160;mtu=9000&#160;198.18.0.1&#160;status=active</text>
+    <text x="511.6" y="715" fill="#e3b341">&#160;&#160;fake-IP&#160;TUN</text>
+    <text x="28.0" y="735" fill="#c9d1d9">&#160;&#160;&#160;&#160;├─&#160;owner:&#160;Mihomo</text>
+    <text x="184.0" y="735" fill="#8b949e">&#160;&#160;pid=41207&#160;confidence=high</text>
+    <text x="28.0" y="755" fill="#8b949e">&#160;&#160;&#160;&#160;└─&#160;basis:&#160;interface&#160;utun8&#160;kind=tun-fakeip;&#160;addr=198.18.0.1;&#160;address/gateway&#160;inside&#160;a&#160;fake-ip&#160;range</text>
+    <text x="28.0" y="775" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="795" fill="#58a6ff">[8]&#160;TCP</text>
+    <text x="28.0" y="815" fill="#c9d1d9">&#160;&#160;&#160;&#160;✓&#160;</text>
+    <text x="74.8" y="815" fill="#56d364">direct&#160;&#160;OK</text>
+    <text x="152.8" y="815" fill="#8b949e">&#160;&#160;0.4ms&#160;&#160;198.18.0.1:52344&#160;→&#160;198.18.0.152:22</text>
+    <text x="28.0" y="835" fill="#e3b341">&#160;&#160;&#160;&#160;⚠&#160;peer&#160;is&#160;a&#160;fake-IP:&#160;the&#160;SYN&#160;was&#160;answered&#160;by&#160;the&#160;local&#160;TUN/proxy,&#160;the&#160;real&#160;remote&#160;is&#160;unverified</text>
+    <text x="28.0" y="855" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;│</text>
+    <text x="28.0" y="875" fill="#58a6ff">[9]&#160;Banner</text>
+    <text x="28.0" y="895" fill="#c9d1d9">&#160;&#160;&#160;&#160;✗&#160;</text>
+    <text x="74.8" y="895" fill="#ff7b72">no&#160;application-layer&#160;bytes&#160;received</text>
+    <text x="347.8" y="895" fill="#8b949e">&#160;&#160;8000ms&#160;&#160;read&#160;tcp&#160;198.18.0.1:52344-&gt;198.18.0.152:22:&#160;i/o&#160;timeout</text>
+    <text x="28.0" y="935" fill="#f0f6fc" font-weight="600">Findings</text>
+    <text x="28.0" y="955" fill="#ff7b72">&#160;&#160;[CRIT]&#160;</text>
+    <text x="98.2" y="955" fill="#f0f6fc" font-weight="600">L7_SWALLOWED&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
+    <text x="285.4" y="955" fill="#ff7b72">TCP&#160;connected,&#160;application&#160;layer&#160;silent&#160;(connection&#160;swallowed)</text>
+    <text x="28.0" y="975" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;port&#160;22&#160;completed&#160;the&#160;handshake&#160;but&#160;sent&#160;no&#160;application&#160;data&#160;in&#160;8000ms:&#160;i/o&#160;timeout.</text>
+    <text x="28.0" y="995" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;This&#160;is&#160;the&#160;textbook&#160;fake-IP&#160;TUN&#160;/&#160;local&#160;proxy&#160;takeover&#160;of&#160;a&#160;non-HTTP&#160;port:&#160;the</text>
+    <text x="28.0" y="1015" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;proxy&#160;answered&#160;the&#160;SYN&#160;locally&#160;and&#160;never&#160;forwarded&#160;a&#160;single&#160;byte.</text>
+    <text x="28.0" y="1035" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;→&#160;</text>
+    <text x="113.8" y="1035" fill="#8b949e">add&#160;a&#160;DIRECT&#160;rule&#160;for&#160;this&#160;port&#160;in&#160;your&#160;proxy&#160;client,&#160;or&#160;leave&#160;TUN&#160;mode;</text>
+    <text x="28.0" y="1055" fill="#8b949e">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;confirm&#160;with&#160;--port&#160;443&#160;that&#160;HTTPS&#160;to&#160;the&#160;same&#160;host&#160;still&#160;works</text>
+    <text x="28.0" y="1075" fill="#ff7b72">&#160;&#160;[CRIT]&#160;</text>
+    <text x="98.2" y="1075" fill="#f0f6fc" font-weight="600">DNS_HIJACKED&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
+    <text x="285.4" y="1075" fill="#ff7b72">DNS&#160;answer&#160;is&#160;hijacked</text>
+    <text x="28.0" y="1095" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;the&#160;system&#160;resolver&#160;returned&#160;fake-IP&#160;198.18.0.152&#160;while&#160;the&#160;DoH&#160;reference&#160;says</text>
+    <text x="28.0" y="1115" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;140.82.121.4</text>
+    <text x="28.0" y="1135" fill="#e3b341">&#160;&#160;[WARN]&#160;</text>
+    <text x="98.2" y="1135" fill="#f0f6fc" font-weight="600">PORT_NONHTTP_ON_TUN&#160;&#160;&#160;&#160;</text>
+    <text x="277.6" y="1135" fill="#e3b341">non-HTTP&#160;port&#160;is&#160;going&#160;through&#160;a&#160;fake-IP&#160;TUN</text>
+    <text x="28.0" y="1155" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;port&#160;22&#160;is&#160;not&#160;an&#160;HTTP/HTTPS&#160;port,&#160;yet&#160;github.com&#160;already&#160;resolves&#160;into&#160;utun8</text>
+    <text x="28.0" y="1175" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;(198.18.0.152&#160;is&#160;a&#160;fake-IP).&#160;Most&#160;clients&#160;only&#160;forward&#160;80/443&#160;properly</text>
+    <text x="28.0" y="1195" fill="#e3b341">&#160;&#160;[WARN]&#160;</text>
+    <text x="98.2" y="1195" fill="#f0f6fc" font-weight="600">TCP_ANSWERED_LOCALLY&#160;&#160;&#160;&#160;</text>
+    <text x="285.4" y="1195" fill="#e3b341">TCP&#160;handshake&#160;answered&#160;by&#160;the&#160;local&#160;TUN/proxy</text>
+    <text x="28.0" y="1215" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;198.18.0.152&#160;is&#160;a&#160;fake-IP&#160;and&#160;the&#160;direct&#160;SYN&#160;was&#160;answered&#160;locally&#160;in&#160;0.4ms;</text>
+    <text x="28.0" y="1235" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;a&#160;successful&#160;handshake&#160;proves&#160;nothing&#160;—&#160;always&#160;read&#160;the&#160;application&#160;layer</text>
+    <text x="28.0" y="1255" fill="#58a6ff">&#160;&#160;[INFO]&#160;</text>
+    <text x="98.2" y="1255" fill="#f0f6fc" font-weight="600">EGRESS_OWNER&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text>
+    <text x="285.4" y="1255" fill="#58a6ff">egress&#160;interface&#160;ownership</text>
+    <text x="28.0" y="1275" fill="#c9d1d9">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;utun8&#160;belongs&#160;to&#160;Mihomo&#160;(pid&#160;41207,&#160;confidence&#160;high)</text>
+    <text x="28.0" y="1315" fill="#f0f6fc" font-weight="600">Verdict&#160;&#160;</text>
+    <text x="98.2" y="1315" fill="#ff7b72">3&#160;blocking&#160;problems&#160;on&#160;this&#160;path:&#160;DNS_FAKEIP,&#160;DNS_HIJACKED,&#160;L7_SWALLOWED</text>
+    <text x="28.0" y="1335" fill="#8b949e">Took&#160;8241ms</text>
+  </g>
+</svg>
