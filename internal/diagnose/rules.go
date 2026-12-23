@@ -5,6 +5,7 @@ package diagnose
 
 import (
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -208,10 +209,11 @@ func Analyze(in Input) ([]model.Finding, string) {
 	r := in.Report
 	var fs []model.Finding
 
-	fs = append(fs, envRules(r)...)
+	fs = append(fs, envRules(r, in)...)
 	fs = append(fs, agentRules(r, in)...)
 	fs = append(fs, dnsRules(r)...)
 	fs = append(fs, routeRules(r, in)...)
+	fs = append(fs, policyRules(r)...)
 	fs = append(fs, portRules(r)...)
 	fs = append(fs, tcpRules(r, in)...)
 	fs = append(fs, bannerRules(r)...)
@@ -259,7 +261,7 @@ func verdict(fs []model.Finding, r *model.Report) string {
 
 // ---------------------------------------------------------------- env rules
 
-func envRules(r *model.Report) []model.Finding {
+func envRules(r *model.Report, in Input) []model.Finding {
 	var fs []model.Finding
 	env := r.Env
 
@@ -294,17 +296,33 @@ func envRules(r *model.Report) []model.Finding {
 			continue
 		}
 		if netparse.IsLoopbackHost(host) {
-			if !isListening(r, host, port) {
-				fs = append(fs, model.Finding{
-					Severity: model.SevCritical,
-					Code:     "ENV_PROXY_DEAD",
-					Layer:    "env",
-					Title:    "环境变量代理端口不可用",
-					Detail: fmt.Sprintf("%s 指向 %s:%d，但该端口没有监听者（可能是代理进程已退出，或被 Fake-IP TUN 吞掉）",
-						raw, host, port),
-					Action: "重启代理客户端，或从环境变量里移除该代理",
-				})
+			if isListening(r, host, port) {
+				continue
 			}
+			if in.ProxyReachable != nil && in.ProxyReachable[port] {
+				// A root-owned listener (Surge / Clash Verge Service Mode) is
+				// invisible to a non-root `lsof`, but the port really is open:
+				// calling that "dead" was the single most common false positive.
+				fs = append(fs, model.Finding{
+					Severity: model.SevInfo,
+					Code:     "ENV_PROXY_ROOT_LISTENER",
+					Layer:    "env",
+					Title:    "环境变量代理端口可达（监听进程非特权不可见）",
+					Detail: fmt.Sprintf("%s 指向 %s:%d：非特权 lsof 看不到监听者，但 TCP 探活成功。监听进程很可能以 root/system 权限运行（Surge / Clash Verge Service Mode 的常见形态）",
+						raw, host, port),
+					Action: "无需处理；想看到监听进程请用 sudo 重跑，或用 --pid/--proc 直接检查代理进程",
+				})
+				continue
+			}
+			fs = append(fs, model.Finding{
+				Severity: model.SevCritical,
+				Code:     "ENV_PROXY_DEAD",
+				Layer:    "env",
+				Title:    "环境变量代理端口不可用",
+				Detail: fmt.Sprintf("%s 指向 %s:%d，该端口既没有可见监听者，TCP 探活也被拒绝/超时（可能是代理进程已退出，或被 Fake-IP TUN 吞掉）",
+					raw, host, port),
+				Action: "重启代理客户端，或从环境变量里移除该代理",
+			})
 		} else if netparse.IsFakeIPString(host) {
 			fs = append(fs, model.Finding{
 				Severity: model.SevCritical,
@@ -580,6 +598,37 @@ func dnsRules(r *model.Report) []model.Finding {
 			Action:   "这是透明代理的正常表现；但意味着任何绕过 TUN 的工具都会拿到错误地址",
 		})
 	}
+
+	// A fake-IPv4 answer next to a real public IPv6 answer is the classic
+	// dual-stack split: an IPv6-preferring client bypasses the fake-IP TUN
+	// entirely and connects to the real server directly.
+	var fakeV4, realV6 []string
+	for _, s := range d.SystemIPs {
+		ip := net.ParseIP(strings.TrimSpace(s))
+		if ip == nil {
+			continue
+		}
+		if ip.To4() != nil {
+			if netparse.IsFakeIPString(s) {
+				fakeV4 = append(fakeV4, s)
+			}
+			continue
+		}
+		if netparse.ClassifyString(s).Category == netparse.CatPublic {
+			realV6 = append(realV6, s)
+		}
+	}
+	if len(fakeV4) > 0 && len(realV6) > 0 {
+		fs = append(fs, model.Finding{
+			Severity: model.SevWarn,
+			Code:     "DNS_DUALSTACK_SPLIT",
+			Layer:    "dns",
+			Title:    "DNS 同时返回 fake-IPv4 与真实公网 IPv6",
+			Detail: fmt.Sprintf("%s 的 A 记录是 fake-IP %s，而 AAAA 记录是真实公网地址 %s。优先 IPv6 的客户端会绕过代理 TUN 直连，典型表现是超时、被阻断或出口 IP 与预期不符",
+				d.Host, strings.Join(fakeV4, ", "), strings.Join(realV6, ", ")),
+			Action: "在代理客户端里开启 IPv6 接管 / IPv6 fake-ip 段，或为该域名配置固定规则；否则为客户端关闭 IPv6 优先",
+		})
+	}
 	return fs
 }
 
@@ -656,6 +705,67 @@ func maskToPrefix(mask string) string {
 	return mask
 }
 
+// ---------------------------------------------------------- policy routing
+
+// stockIPRule reports whether a rule is one of the three rules every Linux host
+// ships with (local / main / default at their canonical priorities).
+func stockIPRule(rule model.IPRule) bool {
+	switch rule.Table {
+	case "local", "main", "default":
+		return rule.Priority == 0 || rule.Priority == 32766 || rule.Priority == 32767
+	}
+	return false
+}
+
+// policyRules explains non-default `ip rule` entries. Tailscale installs its
+// own table (52) and Clash/mihomo redirects with an fwmark → TUN table, so a
+// policy-routing entry is a strong hint about which client owns the traffic.
+func policyRules(r *model.Report) []model.Finding {
+	if len(r.IPRules) == 0 {
+		return nil
+	}
+	var custom []model.IPRule
+	for _, rule := range r.IPRules {
+		if stockIPRule(rule) {
+			continue
+		}
+		custom = append(custom, rule)
+	}
+	if len(custom) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(custom))
+	for _, rule := range custom {
+		desc := fmt.Sprintf("%d: from %s", rule.Priority, orAll(rule.From))
+		if rule.To != "" {
+			desc += " to " + rule.To
+		}
+		if rule.Action != "" {
+			desc += " " + rule.Action
+		}
+		if rule.Table != "" {
+			desc += " lookup " + rule.Table
+		}
+		parts = append(parts, desc)
+	}
+	return []model.Finding{{
+		Severity: model.SevInfo,
+		Code:     "POLICY_ROUTING",
+		Layer:    "route",
+		Title:    "检测到非默认策略路由（ip rule）",
+		Detail: fmt.Sprintf("%d 条非默认 ip rule：%s。Tailscale（table 52）与 Clash/mihomo（fwmark → TUN 表）都用策略路由把流量导进各自的表",
+			len(custom), strings.Join(parts, "；")),
+		Action: "排障时先确认每张表属于哪个客户端；两条策略路由叠加时，后生效的会静默抢走流量",
+	}}
+}
+
+func orAll(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "all"
+	}
+	return s
+}
+
 // httpLikePorts are the ports a proxy client is guaranteed to understand and
 // forward correctly. Anything else going through a fake-IP TUN is a gamble.
 var httpLikePorts = map[int]bool{
@@ -689,10 +799,55 @@ func portRules(r *model.Report) []model.Finding {
 
 // ---------------------------------------------------------------- tcp rules
 
+// envProxyPathOK reports whether the environment-variable proxy chain actually
+// works end to end: the TCP tunnel through the proxy came up *and* an
+// application-layer probe (TLS or HTTP) through that tunnel succeeded.
+//
+// When it is true, a failing direct path is the expected shape of a
+// "proxy-only egress" environment and must not be reported as a blocking
+// problem.
+func envProxyPathOK(r *model.Report) bool {
+	if !r.Env.Any() {
+		return false
+	}
+	tunnelOK := false
+	for _, t := range r.Probes.TCP {
+		if t.Mode == "proxy" && t.OK {
+			tunnelOK = true
+			break
+		}
+	}
+	if !tunnelOK {
+		return false
+	}
+	for _, h := range r.Probes.HTTP {
+		if h.Mode == "proxy" && h.OK {
+			return true
+		}
+	}
+	if r.Probes.TLSViaProxy != nil && r.Probes.TLSViaProxy.Attempted && r.Probes.TLSViaProxy.OK {
+		return true
+	}
+	return false
+}
+
 func tcpRules(r *model.Report, in Input) []model.Finding {
 	var fs []model.Finding
+	proxyOK := envProxyPathOK(r)
 	for _, t := range r.Probes.TCP {
 		if !t.OK {
+			if t.Mode == "direct" && proxyOK {
+				fs = append(fs, model.Finding{
+					Severity: model.SevInfo,
+					Code:     "TCP_DIRECT_BLOCKED_PROXY_OK",
+					Layer:    "tcp",
+					Title:    "直连 TCP 被阻断（预期内：经环境变量代理出网）",
+					Detail: fmt.Sprintf("直连 %s:%d 失败：%s；但经环境变量代理的链路（TCP 隧道 + TLS/HTTP）已经打通，这是纯代理出网环境的正常形态",
+						r.Target.Host, r.Target.Port, t.Err),
+					Action: "无需处理；若确实需要直连，请检查代理客户端的 DIRECT 规则与本机防火墙",
+				})
+				continue
+			}
 			fs = append(fs, model.Finding{
 				Severity: model.SevCritical,
 				Code:     "TCP_FAIL",
@@ -732,6 +887,15 @@ func tcpRules(r *model.Report, in Input) []model.Finding {
 func bannerRules(r *model.Report) []model.Finding {
 	b := r.Probes.Banner
 	if !b.Attempted {
+		if b.SkippedReason != "" {
+			return []model.Finding{{
+				Severity: model.SevInfo,
+				Code:     "L7_BANNER_SKIPPED",
+				Layer:    "l7",
+				Title:    "跳过应用层首包读取",
+				Detail:   b.SkippedReason,
+			}}
+		}
 		return nil
 	}
 	port := r.Target.Port
@@ -772,65 +936,123 @@ func isTimeoutErr(s string) bool {
 // ---------------------------------------------------------------- tls rules
 
 func tlsRules(r *model.Report, in Input) []model.Finding {
+	var fs []model.Finding
 	t := r.Probes.TLS
+	viaProxy := r.Probes.TLSViaProxy
+
+	// A handshake through the environment proxy is reported on its own so a
+	// proxy-only environment still shows the remote certificate / MITM state.
+	if viaProxy != nil && viaProxy.Attempted {
+		if viaProxy.OK {
+			fs = append(fs, tlsOutcomeFindings(*viaProxy, "TLS_VIA_PROXY_", "经环境变量代理 ")...)
+		} else {
+			fs = append(fs, model.Finding{
+				Severity: model.SevWarn,
+				Code:     "TLS_VIA_PROXY_FAIL",
+				Layer:    "tls",
+				Title:    "经环境变量代理的 TLS 握手失败",
+				Detail:   viaProxy.Err,
+				Action:   "代理隧道已建立但握手失败：检查代理是否对该域名做了 MITM/拦截规则，或目标本身不可达",
+			})
+		}
+	}
+
 	if !t.Attempted {
 		if t.SkippedReason != "" {
-			return []model.Finding{{
+			fs = append(fs, model.Finding{
 				Severity: model.SevInfo,
 				Code:     "TLS_SKIPPED",
 				Layer:    "tls",
 				Title:    "跳过 TLS 探测",
 				Detail:   t.SkippedReason,
-			}}
+			})
 		}
-		return nil
+		return fs
 	}
 	if !t.OK {
-		return []model.Finding{{
+		if envProxyPathOK(r) {
+			fs = append(fs, model.Finding{
+				Severity: model.SevInfo,
+				Code:     "TLS_DIRECT_BLOCKED_PROXY_OK",
+				Layer:    "tls",
+				Title:    "直连 TLS 握手失败（预期内：经环境变量代理出网）",
+				Detail:   fmt.Sprintf("直连握手失败：%s；经环境变量代理的链路已打通，证书/MITM 状态请看 TLS_VIA_PROXY_* 项", t.Err),
+			})
+			return fs
+		}
+		fs = append(fs, model.Finding{
 			Severity: model.SevCritical,
 			Code:     "TLS_FAIL",
 			Layer:    "tls",
 			Title:    "TLS 握手失败",
 			Detail:   t.Err,
 			Action:   "若 TCP 正常而 TLS 失败，多半是被中间设备 reset 或 SNI 被阻断",
-		}}
+		})
+		return fs
 	}
-	var fs []model.Finding
-	if t.MITMSuspect {
-		fs = append(fs, model.Finding{
+	fs = append(fs, tlsOutcomeFindings(t, "TLS_", "")...)
+	return fs
+}
+
+// tlsOutcomeFindings classifies a successful handshake. codePrefix lets the
+// direct and the via-proxy handshake carry distinct finding codes.
+func tlsOutcomeFindings(t model.TLSResult, codePrefix, titlePrefix string) []model.Finding {
+	switch {
+	case t.MITMSuspect:
+		return []model.Finding{{
 			Severity: model.SevCritical,
-			Code:     "TLS_MITM",
+			Code:     codePrefix + "MITM",
 			Layer:    "tls",
-			Title:    "TLS 疑似被中间人拦截",
+			Title:    titlePrefix + "TLS 疑似被中间人拦截",
 			Detail:   fmt.Sprintf("%s；证书 Subject=%s Issuer=%s", t.MITMReason, t.LeafSubject, t.LeafIssuer),
 			Action:   "确认是否安装了抓包/企业防火墙证书；AI API 的密钥会经过这台中间设备",
-		})
-	} else if t.Verified {
-		fs = append(fs, model.Finding{
+		}}
+	case t.Verified:
+		return []model.Finding{{
 			Severity: model.SevOK,
-			Code:     "TLS_OK",
+			Code:     codePrefix + "OK",
 			Layer:    "tls",
-			Title:    "TLS 握手正常",
+			Title:    titlePrefix + "TLS 握手正常",
 			Detail:   fmt.Sprintf("%s %s ALPN=%s Issuer=%s", t.Version, t.CipherSuite, t.ALPN, t.LeafIssuer),
-		})
-	} else {
-		fs = append(fs, model.Finding{
+		}}
+	default:
+		return []model.Finding{{
 			Severity: model.SevWarn,
-			Code:     "TLS_UNVERIFIED",
+			Code:     codePrefix + "UNVERIFIED",
 			Layer:    "tls",
-			Title:    "TLS 握手成功但证书链无法验证",
+			Title:    titlePrefix + "TLS 握手成功但证书链无法验证",
 			Detail:   fmt.Sprintf("Subject=%s Issuer=%s；%s", t.LeafSubject, t.LeafIssuer, t.VerifyErr),
-		})
+		}}
 	}
-	return fs
 }
 
 // --------------------------------------------------------------- http rules
 
 func httpRules(r *model.Report) []model.Finding {
 	var fs []model.Finding
+	proxyOK := envProxyPathOK(r)
 	for _, h := range r.Probes.HTTP {
+		if h.SkippedReason != "" {
+			fs = append(fs, model.Finding{
+				Severity: model.SevInfo,
+				Code:     "HTTP_SKIPPED",
+				Layer:    "http",
+				Title:    fmt.Sprintf("跳过 HTTP 探测（%s）", h.Label),
+				Detail:   h.SkippedReason,
+			})
+			continue
+		}
 		if !h.OK {
+			if h.Mode == "direct" && proxyOK {
+				fs = append(fs, model.Finding{
+					Severity: model.SevInfo,
+					Code:     "HTTP_DIRECT_BLOCKED_PROXY_OK",
+					Layer:    "http",
+					Title:    fmt.Sprintf("直连 HTTP 失败（%s，预期内：经环境变量代理出网）", h.Label),
+					Detail:   fmt.Sprintf("%s；经环境变量代理的请求已经成功，直连失败属于代理出网环境的正常形态", h.Err),
+				})
+				continue
+			}
 			fs = append(fs, model.Finding{
 				Severity: model.SevCritical,
 				Code:     "HTTP_FAIL",

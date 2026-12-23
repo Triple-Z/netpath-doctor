@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -96,20 +97,40 @@ func dialViaProxy(ctx context.Context, proxyURL, host string, port int, timeout 
 		return nil, fmt.Errorf("invalid proxy URL %q", proxyURL)
 	}
 	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(phost, strconv.Itoa(pport)))
+	proxyAddr := net.JoinHostPort(phost, strconv.Itoa(pport))
+	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
-		return nil, fmt.Errorf("proxy %s unreachable: %w", net.JoinHostPort(phost, strconv.Itoa(pport)), err)
+		return nil, fmt.Errorf("proxy %s unreachable: %w", proxyAddr, err)
 	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
+	// An `https://` proxy speaks TLS on the proxy hop itself: the CONNECT (or
+	// SOCKS5) exchange happens *inside* the TLS session, not on the raw socket.
+	if strings.EqualFold(proxyScheme(proxyURL), "https") {
+		// ServerName doubles as the verification target; an IP literal is
+		// accepted here (no SNI extension is sent for it) and is what lets the
+		// proxy certificate be checked against an IP SAN.
+		tconn := tls.Client(conn, &tls.Config{
+			ServerName: phost,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("proxy %s TLS handshake failed: %w", proxyAddr, err)
+		}
+		conn = tconn
+	}
+
+	user, pass := proxyCredentials(proxyURL)
+
 	switch netparse.ProxyKind(proxyURL) {
 	case "socks5":
-		if err := socks5Handshake(conn, host, port); err != nil {
+		if err := socks5Handshake(conn, user, pass, host, port); err != nil {
 			conn.Close()
 			return nil, err
 		}
 	default:
-		if err := httpConnectHandshake(conn, host, port); err != nil {
+		if err := httpConnectHandshake(conn, user, pass, host, port); err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -118,9 +139,51 @@ func dialViaProxy(ctx context.Context, proxyURL, host string, port int, timeout 
 	return conn, nil
 }
 
-func httpConnectHandshake(conn net.Conn, host string, port int) error {
-	req := fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\nProxy-Connection: keep-alive\r\n\r\n", host, port, host, port)
-	if _, err := conn.Write([]byte(req)); err != nil {
+// proxyScheme returns the lowercase scheme of a proxy URL, defaulting to http
+// for the bare `host:port` shorthand.
+func proxyScheme(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		return "http"
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme)
+}
+
+// proxyCredentials extracts the optional `user:password` userinfo of a proxy
+// URL. Both halves are empty when the proxy needs no authentication.
+func proxyCredentials(raw string) (string, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return "", ""
+	}
+	pass, _ := u.User.Password()
+	return u.User.Username(), pass
+}
+
+func httpConnectHandshake(conn net.Conn, user, pass, host string, port int) error {
+	target := netparse.JoinHostPort(host, port)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n", target, target)
+	if user != "" || pass != "" {
+		token := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		fmt.Fprintf(&sb, "Proxy-Authorization: Basic %s\r\n", token)
+	}
+	sb.WriteString("\r\n")
+	if _, err := conn.Write([]byte(sb.String())); err != nil {
 		return err
 	}
 	br := bufio.NewReader(conn)
@@ -130,14 +193,24 @@ func httpConnectHandshake(conn net.Conn, host string, port int) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusProxyAuthRequired {
+			return fmt.Errorf("proxy CONNECT returned %s (代理需要认证，请在代理 URL 里带上 user:password)", resp.Status)
+		}
 		return fmt.Errorf("proxy CONNECT returned %s", resp.Status)
 	}
 	return nil
 }
 
-func socks5Handshake(conn net.Conn, host string, port int) error {
-	// greeting: VER=5, NMETHODS=1, METHOD=0 (no auth)
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+func socks5Handshake(conn net.Conn, user, pass, host string, port int) error {
+	// greeting: VER=5, NMETHODS, METHODS. Offer RFC 1929 user/password (0x02)
+	// alongside "no authentication" (0x00) when credentials are configured, so
+	// a proxy that does not need auth still accepts us.
+	methods := []byte{0x00}
+	if user != "" || pass != "" {
+		methods = []byte{0x02, 0x00}
+	}
+	greeting := append([]byte{0x05, byte(len(methods))}, methods...)
+	if _, err := conn.Write(greeting); err != nil {
 		return err
 	}
 	buf := make([]byte, 2)
@@ -147,7 +220,16 @@ func socks5Handshake(conn net.Conn, host string, port int) error {
 	if buf[0] != 0x05 {
 		return errors.New("socks5: bad version")
 	}
-	if buf[1] != 0x00 {
+	switch buf[1] {
+	case 0x00:
+		// no authentication required
+	case 0x02:
+		if err := socks5UserPassAuth(conn, user, pass); err != nil {
+			return err
+		}
+	case 0xff:
+		return errors.New("socks5: server rejected every offered authentication method")
+	default:
 		return fmt.Errorf("socks5: server requires auth method 0x%02x", buf[1])
 	}
 	// request: VER, CMD=CONNECT, RSV, ATYP=domain
@@ -183,6 +265,31 @@ func socks5Handshake(conn net.Conn, host string, port int) error {
 		}
 	default:
 		return fmt.Errorf("socks5: unknown address type 0x%02x", head[3])
+	}
+	return nil
+}
+
+// socks5UserPassAuth performs the RFC 1929 username/password sub-negotiation.
+func socks5UserPassAuth(conn net.Conn, user, pass string) error {
+	if len(user) > 255 || len(pass) > 255 {
+		return errors.New("socks5: username or password longer than 255 bytes")
+	}
+	req := []byte{0x01, byte(len(user))}
+	req = append(req, user...)
+	req = append(req, byte(len(pass)))
+	req = append(req, pass...)
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	resp := make([]byte, 2)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		return err
+	}
+	if resp[0] != 0x01 {
+		return fmt.Errorf("socks5: bad auth version 0x%02x", resp[0])
+	}
+	if resp[1] != 0x00 {
+		return fmt.Errorf("socks5: username/password authentication failed (status 0x%02x)", resp[1])
 	}
 	return nil
 }
@@ -486,42 +593,100 @@ func ProbeSSE(ctx context.Context, opts SSEOptions) model.SSEResult {
 	}
 
 	// Read for `hold`, counting complete events.
-	deadline := time.Now().Add(hold)
-	_ = time.Now()
-	br := bufio.NewReader(resp.Body)
-	var firstEvent time.Duration
-	for time.Now().Before(deadline) {
-		_ = setReadDeadlineIfPossible(resp.Body, time.Until(deadline))
-		line, err := br.ReadString('\n')
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				res.Note = "流被服务端关闭"
-				break
+	//
+	// net/http response bodies expose no read deadline, so a silent stream used
+	// to park `br.ReadString` until the whole request context expired
+	// (`--timeout`, 8s) instead of the much shorter `--sse-hold`. The reader
+	// therefore runs in its own goroutine and the hold window is enforced by a
+	// timer; closing the body unblocks the reader so nothing leaks.
+	type sseLine struct {
+		line string
+		err  error
+	}
+	lines := make(chan sseLine)
+	done := make(chan struct{})
+	go func() {
+		defer close(lines)
+		br := bufio.NewReader(resp.Body)
+		for {
+			line, err := br.ReadString('\n')
+			select {
+			case lines <- sseLine{line: line, err: err}:
+			case <-done:
+				return
 			}
-			break
+			if err != nil {
+				return
+			}
 		}
-		if strings.HasPrefix(line, "data:") || strings.HasPrefix(line, "event:") {
-			res.Events++
-			if res.Events == 1 {
-				firstEvent = time.Since(start)
-				res.FirstEventMs = float64(firstEvent.Microseconds()) / 1000.0
+	}()
+	defer close(done)
+
+	timer := time.NewTimer(hold)
+	defer timer.Stop()
+
+	streamAlive := true
+	var firstEvent time.Duration
+readLoop:
+	for {
+		select {
+		case <-timer.C:
+			// The hold window elapsed while the stream was still open: that is
+			// exactly the keep-alive property we are probing for.
+			break readLoop
+		case l, ok := <-lines:
+			if !ok {
+				streamAlive = false
+				break readLoop
+			}
+			if l.err != nil {
+				streamAlive = false
+				if errors.Is(l.err, io.EOF) {
+					res.Note = "流被服务端关闭"
+				} else if !isBenignStreamErr(l.err) {
+					res.Note = "读取事件流失败：" + l.err.Error()
+				}
+				break readLoop
+			}
+			if strings.HasPrefix(l.line, "data:") || strings.HasPrefix(l.line, "event:") {
+				res.Events++
+				if res.Events == 1 {
+					firstEvent = time.Since(start)
+					res.FirstEventMs = float64(firstEvent.Microseconds()) / 1000.0
+				}
 			}
 		}
 	}
+	// Unblock the reader goroutine before returning.
+	_ = resp.Body.Close()
 	res.AliveAfterMs = msSince(start)
-	res.StreamOpen = res.Events > 0
+	res.StreamOpen = streamAlive || res.Events > 0
 	res.OK = res.StreamOpen
-	if res.OK {
+	switch {
+	case res.Events > 0 && !streamAlive:
+		res.Note = fmt.Sprintf("收到 %d 个事件，但流在 %s 内被服务端关闭", res.Events, hold)
+	case res.Events > 0:
 		res.Note = fmt.Sprintf("收到 %d 个事件，流在 %s 内保持打开", res.Events, hold)
-	} else if res.Note == "" {
+	case res.StreamOpen:
+		res.Note = fmt.Sprintf("未收到事件，但流在 %s 内保持打开（保活正常）", hold)
+	case res.Note == "":
 		res.Note = fmt.Sprintf("未在 %s 内收到任何事件", hold)
 	}
 	return res
 }
 
-// setReadDeadlineIfPossible is a no-op placeholder: net/http response bodies do
-// not expose a deadline, so liveness is bounded by the request context instead.
-func setReadDeadlineIfPossible(io.Reader, time.Duration) error { return nil }
+// isBenignStreamErr reports whether a read error is just us closing the body
+// (or the request context ending) rather than a server-side failure.
+func isBenignStreamErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, http.ErrBodyReadAfterClose) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "closed") || strings.Contains(msg, "context canceled")
+}
 
 func hostHeader(host string, port int, tlsEnabled bool) string {
 	if (tlsEnabled && port == 443) || (!tlsEnabled && port == 80) {

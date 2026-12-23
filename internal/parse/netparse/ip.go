@@ -55,6 +55,11 @@ var builtinFakeIPRanges = []fakeIPRange{
 	{"198.18.0.0/16", "Clash / Mihomo / Surge fake-ip-range"},
 	{"240.0.0.0/4", "reserved class-E block, used as fake-ip by some clients"},
 	{"192.0.0.0/24", "IETF protocol assignments block, used as fake-ip by some clients"},
+	// IPv6 fake-ip: mihomo defaults to fc00::/18, sing-box ships
+	// fdfe:dcba:9876::/96. Without these a dual-stack TUN answer looks like a
+	// real public IPv6 address and every fake-ip rule silently misfires.
+	{"fc00::/18", "Mihomo / Clash default IPv6 fake-ip-range"},
+	{"fdfe:dcba:9876::/96", "sing-box default IPv6 fake-ip-range"},
 }
 
 // cgnatRange is RFC 6598 shared address space, used by Tailscale and carrier

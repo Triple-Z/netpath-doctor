@@ -265,12 +265,13 @@ type TCPResult struct {
 
 // BannerResult is the outcome of a plain-text application banner read.
 type BannerResult struct {
-	Attempted  bool    `json:"attempted"`
-	OK         bool    `json:"ok"`
-	Bytes      int     `json:"bytes"`
-	Preview    string  `json:"preview,omitempty"`
-	DurationMs float64 `json:"duration_ms"`
-	Err        string  `json:"error,omitempty"`
+	Attempted     bool    `json:"attempted"`
+	OK            bool    `json:"ok"`
+	Bytes         int     `json:"bytes"`
+	Preview       string  `json:"preview,omitempty"`
+	DurationMs    float64 `json:"duration_ms"`
+	Err           string  `json:"error,omitempty"`
+	SkippedReason string  `json:"skipped_reason,omitempty"`
 }
 
 // TLSResult is the outcome of a TLS handshake probe.
@@ -278,6 +279,7 @@ type TLSResult struct {
 	Attempted     bool    `json:"attempted"`
 	OK            bool    `json:"ok"`
 	DurationMs    float64 `json:"duration_ms"`
+	ViaProxy      string  `json:"via_proxy,omitempty"`
 	Version       string  `json:"version,omitempty"`
 	CipherSuite   string  `json:"cipher_suite,omitempty"`
 	ALPN          string  `json:"alpn,omitempty"`
@@ -296,17 +298,18 @@ type TLSResult struct {
 
 // HTTPResult is the outcome of one HTTP request.
 type HTTPResult struct {
-	Label      string            `json:"label"` // h1-direct | h2-direct | h1-proxy ...
-	Mode       string            `json:"mode"`  // direct | proxy
-	ViaProxy   string            `json:"via_proxy,omitempty"`
-	Proto      string            `json:"proto,omitempty"`
-	OK         bool              `json:"ok"`
-	Status     int               `json:"status,omitempty"`
-	StatusText string            `json:"status_text,omitempty"`
-	DurationMs float64           `json:"duration_ms"`
-	Server     string            `json:"server,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	Err        string            `json:"error,omitempty"`
+	Label         string            `json:"label"` // h1-direct | h2-direct | h1-proxy ...
+	Mode          string            `json:"mode"`  // direct | proxy
+	ViaProxy      string            `json:"via_proxy,omitempty"`
+	Proto         string            `json:"proto,omitempty"`
+	OK            bool              `json:"ok"`
+	Status        int               `json:"status,omitempty"`
+	StatusText    string            `json:"status_text,omitempty"`
+	DurationMs    float64           `json:"duration_ms"`
+	Server        string            `json:"server,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	Err           string            `json:"error,omitempty"`
+	SkippedReason string            `json:"skipped_reason,omitempty"`
 }
 
 // WSResult is the outcome of a WebSocket upgrade probe.
@@ -340,12 +343,25 @@ type SSEResult struct {
 
 // ProbeResults bundles every application-layer probe.
 type ProbeResults struct {
-	TCP    []TCPResult  `json:"tcp,omitempty"`
-	Banner BannerResult `json:"banner,omitempty"`
-	TLS    TLSResult    `json:"tls"`
-	HTTP   []HTTPResult `json:"http,omitempty"`
-	WS     WSResult     `json:"ws"`
-	SSE    SSEResult    `json:"sse"`
+	TCP         []TCPResult  `json:"tcp,omitempty"`
+	Banner      BannerResult `json:"banner,omitempty"`
+	TLS         TLSResult    `json:"tls"`
+	TLSViaProxy *TLSResult   `json:"tls_via_proxy,omitempty"`
+	HTTP        []HTTPResult `json:"http,omitempty"`
+	WS          WSResult     `json:"ws"`
+	SSE         SSEResult    `json:"sse"`
+}
+
+// IPRule is one row of `ip rule list` (Linux policy routing). It exists so the
+// diagnose layer can explain non-default policy routing (Tailscale table 52,
+// Clash/mihomo fwmark → TUN table) without importing a platform package.
+type IPRule struct {
+	Priority int    `json:"priority"`
+	From     string `json:"from,omitempty"`
+	To       string `json:"to,omitempty"`
+	Table    string `json:"table,omitempty"`
+	Action   string `json:"action,omitempty"`
+	Raw      string `json:"raw,omitempty"`
 }
 
 // ProcessInfo is the result of --pid / --proc mode.
@@ -375,6 +391,7 @@ type Report struct {
 	Listeners   []Listener   `json:"listeners,omitempty"`
 	DNS         DNSResult    `json:"dns"`
 	Probes      ProbeResults `json:"probes"`
+	IPRules     []IPRule     `json:"ip_rules,omitempty"`
 	Process     *ProcessInfo `json:"process,omitempty"`
 	Findings    []Finding    `json:"findings,omitempty"`
 	Verdict     string       `json:"verdict,omitempty"`

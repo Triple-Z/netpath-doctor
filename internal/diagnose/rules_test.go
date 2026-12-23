@@ -38,7 +38,7 @@ func baseReport() *model.Report {
 
 func TestEnvRulesNoProxy(t *testing.T) {
 	r := baseReport()
-	fs := envRules(r)
+	fs := envRules(r, Input{Report: r})
 	if _, ok := codes(fs)["ENV_PROXY_NONE"]; !ok {
 		t.Fatalf("expected ENV_PROXY_NONE, got %v", fs)
 	}
@@ -51,7 +51,7 @@ func TestEnvRulesProxySet(t *testing.T) {
 		SetKeys:   []string{"HTTP_PROXY"},
 		NoProxy:   "127.0.0.1,localhost,::1",
 	}
-	fs := envRules(r)
+	fs := envRules(r, Input{Report: r})
 	if _, ok := codes(fs)["ENV_PROXY_SET"]; !ok {
 		t.Fatalf("expected ENV_PROXY_SET, got %v", fs)
 	}
@@ -64,7 +64,7 @@ func TestEnvRulesDeadProxyPort(t *testing.T) {
 	r := baseReport()
 	r.Env = model.EnvProxy{HTTPProxy: "http://127.0.0.1:7890", SetKeys: []string{"HTTP_PROXY"}}
 	// No listeners at all -> the proxy port must be reported as dead.
-	fs := envRules(r)
+	fs := envRules(r, Input{Report: r})
 	f, ok := codes(fs)["ENV_PROXY_DEAD"]
 	if !ok {
 		t.Fatalf("expected ENV_PROXY_DEAD, got %v", fs)
@@ -78,7 +78,7 @@ func TestEnvRulesLiveProxyPort(t *testing.T) {
 	r := baseReport()
 	r.Env = model.EnvProxy{HTTPProxy: "http://127.0.0.1:7890", SetKeys: []string{"HTTP_PROXY"}}
 	r.Listeners = []model.Listener{{Command: "mihomo", PID: 1, Addr: "127.0.0.1", Port: 7890}}
-	fs := envRules(r)
+	fs := envRules(r, Input{Report: r})
 	if _, ok := codes(fs)["ENV_PROXY_DEAD"]; ok {
 		t.Fatal("a listening proxy port must not be reported as dead")
 	}
@@ -88,7 +88,7 @@ func TestEnvRulesWildcardListenerCounts(t *testing.T) {
 	r := baseReport()
 	r.Env = model.EnvProxy{AllProxy: "socks5://127.0.0.1:1080", SetKeys: []string{"ALL_PROXY"}}
 	r.Listeners = []model.Listener{{Command: "x", PID: 1, Addr: "*", Port: 1080}}
-	if _, ok := codes(envRules(r))["ENV_PROXY_DEAD"]; ok {
+	if _, ok := codes(envRules(r, Input{Report: r}))["ENV_PROXY_DEAD"]; ok {
 		t.Fatal("a wildcard listener must satisfy the proxy port")
 	}
 }
@@ -96,7 +96,7 @@ func TestEnvRulesWildcardListenerCounts(t *testing.T) {
 func TestEnvRulesFakeIPProxyHost(t *testing.T) {
 	r := baseReport()
 	r.Env = model.EnvProxy{HTTPProxy: "http://198.18.0.5:7890", SetKeys: []string{"HTTP_PROXY"}}
-	f, ok := codes(envRules(r))["ENV_PROXY_FAKEIP"]
+	f, ok := codes(envRules(r, Input{Report: r}))["ENV_PROXY_FAKEIP"]
 	if !ok {
 		t.Fatal("expected ENV_PROXY_FAKEIP")
 	}
@@ -108,7 +108,7 @@ func TestEnvRulesFakeIPProxyHost(t *testing.T) {
 func TestEnvRulesNoProxyMissingLocalhost(t *testing.T) {
 	r := baseReport()
 	r.Env = model.EnvProxy{HTTPProxy: "http://127.0.0.1:7890", SetKeys: []string{"HTTP_PROXY"}, NoProxy: "example.com"}
-	if _, ok := codes(envRules(r))["ENV_PROXY_NO_LOCALHOST_BYPASS"]; !ok {
+	if _, ok := codes(envRules(r, Input{Report: r}))["ENV_PROXY_NO_LOCALHOST_BYPASS"]; !ok {
 		t.Fatal("expected ENV_PROXY_NO_LOCALHOST_BYPASS")
 	}
 }
@@ -117,7 +117,7 @@ func TestEnvRulesSystemAndEnvProxy(t *testing.T) {
 	r := baseReport()
 	r.Env = model.EnvProxy{HTTPProxy: "http://127.0.0.1:7890", SetKeys: []string{"HTTP_PROXY"}, NoProxy: "localhost"}
 	r.SysProxy = &model.SystemProxy{HTTPEnabled: true, HTTPAddr: "127.0.0.1:8080"}
-	if _, ok := codes(envRules(r))["ENV_AND_SYSTEM_PROXY"]; !ok {
+	if _, ok := codes(envRules(r, Input{Report: r}))["ENV_AND_SYSTEM_PROXY"]; !ok {
 		t.Fatal("expected ENV_AND_SYSTEM_PROXY")
 	}
 }
@@ -820,5 +820,300 @@ func TestPathHealthy(t *testing.T) {
 				t.Fatalf("pathHealthy = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// ------------------------------------------------- root-owned proxy listener
+
+func TestEnvRulesReachableProxyPortIsNotDead(t *testing.T) {
+	r := baseReport()
+	r.Env = model.EnvProxy{HTTPProxy: "http://127.0.0.1:7890", SetKeys: []string{"HTTP_PROXY"}}
+	// lsof (non-root) sees nothing, but the port answers a TCP connect.
+	in := Input{Report: r, ProxyReachable: map[int]bool{7890: true}}
+	fs := envRules(r, in)
+	if _, ok := codes(fs)["ENV_PROXY_DEAD"]; ok {
+		t.Fatalf("a reachable proxy port must never be reported dead: %v", fs)
+	}
+	f, ok := codes(fs)["ENV_PROXY_ROOT_LISTENER"]
+	if !ok {
+		t.Fatalf("expected ENV_PROXY_ROOT_LISTENER, got %v", fs)
+	}
+	if f.Severity != model.SevInfo {
+		t.Fatalf("severity = %q, want info", f.Severity)
+	}
+	if !strings.Contains(f.Detail, "root") {
+		t.Fatalf("detail must explain the root listener: %q", f.Detail)
+	}
+}
+
+func TestEnvRulesUnreachableProxyPortIsDead(t *testing.T) {
+	r := baseReport()
+	r.Env = model.EnvProxy{HTTPProxy: "http://127.0.0.1:7890", SetKeys: []string{"HTTP_PROXY"}}
+	in := Input{Report: r, ProxyReachable: map[int]bool{7890: false}}
+	fs := envRules(r, in)
+	if severityOf(fs, "ENV_PROXY_DEAD") != model.SevCritical {
+		t.Fatalf("a refused proxy port must stay critical: %v", fs)
+	}
+	if _, ok := codes(fs)["ENV_PROXY_ROOT_LISTENER"]; ok {
+		t.Fatal("no root-listener hint when the port is really closed")
+	}
+}
+
+func TestEnvRulesListeningPortWinsOverProbe(t *testing.T) {
+	r := baseReport()
+	r.Env = model.EnvProxy{HTTPProxy: "http://127.0.0.1:7890", SetKeys: []string{"HTTP_PROXY"}}
+	r.Listeners = []model.Listener{{Command: "mihomo", PID: 1, Addr: "127.0.0.1", Port: 7890}}
+	in := Input{Report: r, ProxyReachable: map[int]bool{7890: true}}
+	fs := envRules(r, in)
+	if _, ok := codes(fs)["ENV_PROXY_ROOT_LISTENER"]; ok {
+		t.Fatal("a visible listener needs no root-listener hint")
+	}
+	if _, ok := codes(fs)["ENV_PROXY_DEAD"]; ok {
+		t.Fatal("a visible listener must not be reported dead")
+	}
+}
+
+// ------------------------------------------------------ proxy-only egress
+
+func proxyOnlyReport() *model.Report {
+	r := baseReport()
+	r.Env = model.EnvProxy{
+		HTTPSProxy: "http://127.0.0.1:7890",
+		SetKeys:    []string{"HTTPS_PROXY"},
+		NoProxy:    "127.0.0.1,localhost,::1",
+	}
+	r.Probes.TCP = []model.TCPResult{
+		{Mode: "direct", OK: false, Err: "dial tcp: i/o timeout"},
+		{Mode: "proxy", OK: true, ViaProxy: "http://127.0.0.1:7890", ProxyKind: "http-connect"},
+	}
+	return r
+}
+
+func TestEnvProxyPathOK(t *testing.T) {
+	r := proxyOnlyReport()
+	if envProxyPathOK(r) {
+		t.Fatal("TCP alone is not enough: an application-layer probe must succeed")
+	}
+	r.Probes.HTTP = []model.HTTPResult{{Label: "h1-envproxy", Mode: "proxy", OK: true, Status: 200}}
+	if !envProxyPathOK(r) {
+		t.Fatal("a successful via-proxy HTTP probe must make the proxy path count as OK")
+	}
+
+	r2 := proxyOnlyReport()
+	r2.Probes.TLSViaProxy = &model.TLSResult{Attempted: true, OK: true, Verified: true}
+	if !envProxyPathOK(r2) {
+		t.Fatal("a successful via-proxy TLS handshake must make the proxy path count as OK")
+	}
+
+	r3 := proxyOnlyReport()
+	r3.Probes.HTTP = []model.HTTPResult{{Label: "h1-envproxy", Mode: "proxy", Err: "EOF"}}
+	if envProxyPathOK(r3) {
+		t.Fatal("a failed via-proxy HTTP probe must not make the proxy path OK")
+	}
+
+	r4 := baseReport()
+	r4.Probes.TCP = []model.TCPResult{{Mode: "direct", OK: true}}
+	if envProxyPathOK(r4) {
+		t.Fatal("without an env proxy there is no proxy path")
+	}
+}
+
+func TestTCPRulesDowngradeDirectFailureWhenProxyWorks(t *testing.T) {
+	r := proxyOnlyReport()
+	r.Probes.HTTP = []model.HTTPResult{{Label: "h1-envproxy", Mode: "proxy", OK: true, Status: 200}}
+	fs := tcpRules(r, Input{Report: r})
+	if _, ok := codes(fs)["TCP_FAIL"]; ok {
+		t.Fatalf("a proxy-only environment must not raise TCP_FAIL: %v", fs)
+	}
+	f, ok := codes(fs)["TCP_DIRECT_BLOCKED_PROXY_OK"]
+	if !ok {
+		t.Fatalf("expected TCP_DIRECT_BLOCKED_PROXY_OK, got %v", fs)
+	}
+	if f.Severity != model.SevInfo {
+		t.Fatalf("severity = %q, want info", f.Severity)
+	}
+}
+
+func TestHTTPRulesSkipAndDowngrade(t *testing.T) {
+	r := proxyOnlyReport()
+	r.Probes.HTTP = []model.HTTPResult{
+		{Label: "h1-direct", Mode: "direct", SkippedReason: "直连 TCP 已失败，跳过同样走直连的探测"},
+		{Label: "h1-envproxy", Mode: "proxy", OK: true, Status: 200},
+	}
+	fs := httpRules(r)
+	if _, ok := codes(fs)["HTTP_FAIL"]; ok {
+		t.Fatalf("a skipped probe must not fail: %v", fs)
+	}
+	if severityOf(fs, "HTTP_SKIPPED") != model.SevInfo {
+		t.Fatalf("expected an INFO HTTP_SKIPPED, got %v", fs)
+	}
+	if severityOf(fs, "HTTP_OK") != model.SevOK {
+		t.Fatalf("the via-proxy probe must still be reported: %v", fs)
+	}
+
+	r2 := proxyOnlyReport()
+	r2.Probes.HTTP = []model.HTTPResult{
+		{Label: "h1-direct", Mode: "direct", Err: "dial tcp: i/o timeout"},
+		{Label: "h1-envproxy", Mode: "proxy", OK: true, Status: 200},
+	}
+	fs2 := httpRules(r2)
+	if _, ok := codes(fs2)["HTTP_FAIL"]; ok {
+		t.Fatalf("direct failure with a working proxy path must not be critical: %v", fs2)
+	}
+	if severityOf(fs2, "HTTP_DIRECT_BLOCKED_PROXY_OK") != model.SevInfo {
+		t.Fatalf("expected INFO HTTP_DIRECT_BLOCKED_PROXY_OK, got %v", fs2)
+	}
+}
+
+func TestTLSRulesViaProxy(t *testing.T) {
+	r := proxyOnlyReport()
+	r.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: "直连 TCP 已失败"}
+	r.Probes.TLSViaProxy = &model.TLSResult{
+		Attempted: true, OK: true, Verified: true,
+		Version: "TLS1.3", CipherSuite: "TLS_AES_128_GCM_SHA256", ALPN: "h2",
+		LeafIssuer: "CN=Let's Encrypt",
+	}
+	fs := tlsRules(r, Input{Report: r})
+	if severityOf(fs, "TLS_VIA_PROXY_OK") != model.SevOK {
+		t.Fatalf("expected TLS_VIA_PROXY_OK, got %v", fs)
+	}
+	if severityOf(fs, "TLS_SKIPPED") != model.SevInfo {
+		t.Fatalf("expected an INFO TLS_SKIPPED, got %v", fs)
+	}
+	if _, ok := codes(fs)["TLS_FAIL"]; ok {
+		t.Fatalf("a skipped direct handshake must not fail: %v", fs)
+	}
+}
+
+func TestTLSRulesDirectFailureDowngradedWhenProxyWorks(t *testing.T) {
+	r := proxyOnlyReport()
+	r.Probes.TLS = model.TLSResult{Attempted: true, Err: "connection reset"}
+	r.Probes.TLSViaProxy = &model.TLSResult{Attempted: true, OK: true, MITMSuspect: true, MITMReason: "self-signed"}
+	fs := tlsRules(r, Input{Report: r})
+	if _, ok := codes(fs)["TLS_FAIL"]; ok {
+		t.Fatalf("direct failure with a working proxy path must not be critical: %v", fs)
+	}
+	if severityOf(fs, "TLS_DIRECT_BLOCKED_PROXY_OK") != model.SevInfo {
+		t.Fatalf("expected INFO TLS_DIRECT_BLOCKED_PROXY_OK, got %v", fs)
+	}
+	if severityOf(fs, "TLS_VIA_PROXY_MITM") != model.SevCritical {
+		t.Fatalf("the via-proxy MITM verdict must survive: %v", fs)
+	}
+}
+
+func TestTLSRulesViaProxyFailure(t *testing.T) {
+	r := proxyOnlyReport()
+	r.Probes.TLS = model.TLSResult{Attempted: false, SkippedReason: "直连 TCP 已失败"}
+	r.Probes.TLSViaProxy = &model.TLSResult{Attempted: true, Err: "handshake failure"}
+	fs := tlsRules(r, Input{Report: r})
+	if severityOf(fs, "TLS_VIA_PROXY_FAIL") != model.SevWarn {
+		t.Fatalf("expected a WARN TLS_VIA_PROXY_FAIL, got %v", fs)
+	}
+}
+
+func TestBannerRulesSkipped(t *testing.T) {
+	r := baseReport()
+	r.Probes.Banner = model.BannerResult{Attempted: false, SkippedReason: "直连 TCP 已失败"}
+	fs := bannerRules(r)
+	if len(fs) != 1 || fs[0].Code != "L7_BANNER_SKIPPED" {
+		t.Fatalf("bannerRules = %v", fs)
+	}
+	if fs[0].Severity != model.SevInfo {
+		t.Fatalf("severity = %q", fs[0].Severity)
+	}
+}
+
+// ------------------------------------------------------- dual-stack split
+
+func TestDNSRulesDualStackSplit(t *testing.T) {
+	r := baseReport()
+	r.DNS = model.DNSResult{
+		Host:         "api.example.com",
+		SystemIPs:    []string{"198.18.0.152", "2606:4700:4700::1111"},
+		ReferenceIPs: []string{"1.2.3.4"},
+		ReferenceVia: "doh:cloudflare-dns.com",
+		FakeIP:       true,
+		FakeIPReason: "198.18.0.0/15",
+	}
+	f, ok := codes(dnsRules(r))["DNS_DUALSTACK_SPLIT"]
+	if !ok {
+		t.Fatalf("expected DNS_DUALSTACK_SPLIT, got %v", dnsRules(r))
+	}
+	if f.Severity != model.SevWarn {
+		t.Fatalf("severity = %q, want warn", f.Severity)
+	}
+	if !strings.Contains(f.Detail, "2606:4700:4700::1111") {
+		t.Fatalf("detail = %q", f.Detail)
+	}
+}
+
+func TestDNSRulesDualStackSplitNotFired(t *testing.T) {
+	cases := []struct {
+		name string
+		ips  []string
+	}{
+		{"fake v4 only", []string{"198.18.0.152"}},
+		{"real v4 and v6", []string{"1.2.3.4", "2606:4700:4700::1111"}},
+		{"fake v4 and fake v6", []string{"198.18.0.152", "fc00::1"}},
+		{"fake v4 and reserved v6", []string{"198.18.0.152", "fd00::1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := baseReport()
+			r.DNS = model.DNSResult{Host: "api.example.com", SystemIPs: tc.ips}
+			if _, ok := codes(dnsRules(r))["DNS_DUALSTACK_SPLIT"]; ok {
+				t.Fatalf("DNS_DUALSTACK_SPLIT must not fire for %v", tc.ips)
+			}
+		})
+	}
+}
+
+// --------------------------------------------------------- policy routing
+
+func TestPolicyRules(t *testing.T) {
+	r := baseReport()
+	r.IPRules = []model.IPRule{
+		{Priority: 0, From: "all", Table: "local"},
+		{Priority: 100, From: "all", Action: "fwmark 0x1", Table: "100"},
+		{Priority: 5270, From: "all", Table: "52"},
+		{Priority: 32766, From: "all", Table: "main"},
+		{Priority: 32767, From: "all", Table: "default"},
+	}
+	fs := policyRules(r)
+	if len(fs) != 1 || fs[0].Code != "POLICY_ROUTING" {
+		t.Fatalf("policyRules = %v", fs)
+	}
+	if fs[0].Severity != model.SevInfo {
+		t.Fatalf("severity = %q, want info", fs[0].Severity)
+	}
+	if !strings.Contains(fs[0].Detail, "fwmark 0x1") || !strings.Contains(fs[0].Detail, "lookup 52") {
+		t.Fatalf("detail = %q", fs[0].Detail)
+	}
+	if strings.Contains(fs[0].Detail, "lookup main") {
+		t.Fatalf("stock rules must not be listed: %q", fs[0].Detail)
+	}
+}
+
+func TestPolicyRulesOnlyStock(t *testing.T) {
+	r := baseReport()
+	r.IPRules = []model.IPRule{
+		{Priority: 0, From: "all", Table: "local"},
+		{Priority: 32766, From: "all", Table: "main"},
+		{Priority: 32767, From: "all", Table: "default"},
+	}
+	if got := policyRules(r); got != nil {
+		t.Fatalf("stock rules only must stay silent, got %v", got)
+	}
+	if got := policyRules(baseReport()); got != nil {
+		t.Fatalf("no rules at all must stay silent, got %v", got)
+	}
+}
+
+func TestAnalyzeIncludesPolicyRules(t *testing.T) {
+	r := baseReport()
+	r.IPRules = []model.IPRule{{Priority: 100, From: "all", Action: "fwmark 0x1", Table: "100"}}
+	fs, _ := Analyze(Input{Report: r})
+	if _, ok := codes(fs)["POLICY_ROUTING"]; !ok {
+		t.Fatalf("Analyze must run the policy rules: %v", fs)
 	}
 }
