@@ -54,7 +54,11 @@ const (
 type Config struct {
 	Mode string // ktrace.ModeProbe or ktrace.ModeWatch
 	PIDs []int
-	UID  int // only sockets opened by this user; 0 means everybody
+	// Starts holds the start time of every PID as /proc/<pid>/stat shows it,
+	// in clock ticks. A PID without one is followed without the check that it
+	// is still the same process.
+	Starts map[int]uint64
+	UID    int // only sockets opened by this user; 0 means everybody
 	// RingBytes overrides the size of the ring buffer; tests only.
 	RingBytes uint32
 }
@@ -179,9 +183,14 @@ func open(cfg Config, groups [][]hook) (_ *Tracer, err error) {
 	if cfg.RingBytes != 0 {
 		spec.Maps["npd_events"].MaxEntries = cfg.RingBytes
 	}
+	// The namespace of the calling thread. /proc/self is the thread group
+	// leader, which may live somewhere else when a program moved a thread into
+	// a namespace of its own.
 	var st unix.Stat_t
-	if err := unix.Stat("/proc/self/ns/net", &st); err != nil {
-		return nil, fmt.Errorf("network namespace: %w", err)
+	if err := unix.Stat("/proc/thread-self/ns/net", &st); err != nil {
+		if err := unix.Stat("/proc/self/ns/net", &st); err != nil {
+			return nil, fmt.Errorf("network namespace: %w", err)
+		}
 	}
 	for name, v := range map[string]any{
 		"own_netns": uint32(st.Ino), "only_uid": uint32(cfg.UID), "any_uid": cfg.UID == 0,
@@ -195,7 +204,7 @@ func open(cfg Config, groups [][]hook) (_ *Tracer, err error) {
 		return nil, fmt.Errorf("load: %w", err)
 	}
 	for _, pid := range cfg.PIDs {
-		if err := t.coll.Maps["npd_pids"].Put(uint32(pid), uint8(1)); err != nil {
+		if err := t.coll.Maps["npd_pids"].Put(uint32(pid), bpf.KtraceProc{Start: cfg.Starts[pid]}); err != nil {
 			return nil, fmt.Errorf("pids: %w", err)
 		}
 	}
@@ -318,7 +327,8 @@ func (t *Tracer) Close() {
 	}
 }
 
-var kinds = map[uint32]string{1: ktrace.KindState, 2: ktrace.KindDrop, 3: ktrace.KindTX, 4: ktrace.KindRX}
+var kinds = map[uint32]string{1: ktrace.KindState, 2: ktrace.KindDrop, 3: ktrace.KindTX, 4: ktrace.KindRX,
+	5: ktrace.KindAmbiguous}
 
 func (t *Tracer) decode(r *bpf.KtraceEvent) *ktrace.Event {
 	e := &ktrace.Event{

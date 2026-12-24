@@ -158,7 +158,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, stop <-chan o
 	}
 	// Kernels before 5.11 charge maps to this limit. It only affects us.
 	_ = unix.Setrlimit(unix.RLIMIT_MEMLOCK, &unix.Rlimit{Cur: unix.RLIM_INFINITY, Max: unix.RLIM_INFINITY})
-	t, err := tracer.Open(tracer.Config{Mode: req.mode, PIDs: pids, UID: uid})
+	t, err := tracer.Open(tracer.Config{Mode: req.mode, PIDs: pids, Starts: starts, UID: uid})
 	if err != nil {
 		return fail(err)
 	}

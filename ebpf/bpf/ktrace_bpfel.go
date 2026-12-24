@@ -18,12 +18,16 @@ type KtraceConn struct {
 	Id         uint64
 	Wire       KtraceTuple
 	Sock       KtraceTuple
+	Cookie     uint64
 	OpenFamily uint32
+	OpenNetns  uint32
+	OpenUid    uint32
 	OpenDport  uint16
 	OpenDaddr  [16]uint8
+	OpenSaddr  [16]uint8
 	Simopen    uint8
-	Pad        [5]uint8
-	_          [4]byte
+	Pad        [3]uint8
+	_          [6]byte
 }
 
 type KtraceEvent struct {
@@ -49,6 +53,17 @@ type KtraceEvent struct {
 	Saddr     [16]uint8
 	Daddr     [16]uint8
 	Comm      [16]uint8
+}
+
+type KtraceIndex struct {
+	_  structs.HostLayout
+	Id uint64
+	Sk uint64
+}
+
+type KtraceProc struct {
+	_     structs.HostLayout
+	Start uint64
 }
 
 type KtraceTuple struct {

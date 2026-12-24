@@ -14,7 +14,10 @@ var allowedHelpers = map[asm.BuiltinFunc]bool{
 	asm.FnProbeReadKernel: true, asm.FnKtimeGetNs: true,
 	asm.FnGetCurrentPidTgid: true, asm.FnGetCurrentUidGid: true, asm.FnGetCurrentComm: true,
 	asm.FnGetCurrentTask: true,
-	asm.FnRingbufReserve: true, asm.FnRingbufSubmit: true, asm.FnRingbufQuery: true,
+	// It makes the kernel assign the socket its cookie, which identifies the
+	// socket instance; it changes nothing else about the socket.
+	asm.FnGetSocketCookie: true,
+	asm.FnRingbufReserve:  true, asm.FnRingbufSubmit: true, asm.FnRingbufQuery: true,
 }
 
 // The committed object must stay observation-only.
