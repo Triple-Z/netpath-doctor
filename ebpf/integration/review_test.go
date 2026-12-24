@@ -926,3 +926,94 @@ func TestFullIndexAttributesNothing(t *testing.T) {
 		}
 	}
 }
+
+// Addresses that two connections claimed stay that way. The record of such
+// addresses is only written, never removed, so a connection that registers
+// them afterwards gets nothing attributed, whatever happened to the entry of
+// the index.
+func TestAmbiguousRecordHolds(t *testing.T) {
+	l := newLab(t)
+	srv := l.listener(l.b, serverIP, 7807) // nobody accepts: no second connection
+	defer unix.Close(srv)
+	tr, err := tracer.Open(tracer.Config{Mode: ktrace.ModeProbe, PIDs: []int{os.Getpid()}})
+	must(t, err)
+	defer tr.Close()
+	if m := tr.Missing(); m != nil {
+		t.Fatalf("hooks are missing: %v (features %v)", m, tr.Features())
+	}
+	events, stop := eventsOf(tr)
+	record := tr.Collection().Maps["npd_ambiguous"]
+	index := tr.Collection().Maps["npd_tuples"]
+
+	// The addresses are recorded as claimed twice before the connection that
+	// uses them is opened.
+	tuple := bpf.KtraceTuple{Family: 4, Sport: 40007, Dport: 7807}
+	copy(tuple.Saddr[:4], net.ParseIP(clientIP).To4())
+	copy(tuple.Daddr[:4], net.ParseIP(serverIP).To4())
+	must(t, record.Put(tuple, uint64(1)))
+
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	must(t, err)
+	defer unix.Close(fd)
+	must(t, unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1))
+	must(t, unix.Bind(fd, &unix.SockaddrInet4{Port: 40007, Addr: [4]byte{198, 51, 100, 1}}))
+	if err := unix.Connect(fd, &unix.SockaddrInet4{Port: 7807, Addr: [4]byte{198, 51, 100, 2}}); err != unix.EINPROGRESS {
+		t.Fatalf("connect: %v", err)
+	}
+	var syn ktrace.Event
+	told := 0
+	deadline := time.After(5 * time.Second)
+	for syn.Kind == "" {
+		select {
+		case e := <-events:
+			if e.Kind == ktrace.KindAmbiguous {
+				told++
+			}
+			if e.Kind == ktrace.KindTX && e.Flags&ktrace.FlagSYN != 0 {
+				syn = e
+			}
+		case <-deadline:
+			t.Fatal("the SYN was not seen")
+		}
+	}
+	if syn.Src != clientIP+":40007" || syn.Dst != serverIP+":7807" {
+		t.Fatalf("the connection uses %s -> %s", syn.Src, syn.Dst)
+	}
+	var ix bpf.KtraceIndex
+	if err := index.Lookup(tuple, &ix); err == nil {
+		t.Errorf("the entry of the index names connection %d", ix.Id)
+	}
+
+	// An answer that arrives for these addresses is not attributed: the
+	// address index has no entry for them. A packet that carries the socket of
+	// the connection is another matter: that one is attributed by identity.
+	sendTCP(t, l, syn.Dst, syn.Src, 0x12, 0) // SYN-ACK
+	rx := 0
+	for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); {
+		select {
+		case e := <-events:
+			switch e.Kind {
+			case ktrace.KindRX:
+				rx++
+			case ktrace.KindAmbiguous:
+				told++
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if rx != 0 {
+		t.Errorf("recorded addresses: %d answers, want none", rx)
+	}
+	if told == 0 {
+		t.Error("the connection was not marked")
+	}
+
+	// The record is still there when the connection ends.
+	must(t, unix.Close(fd))
+	time.Sleep(200 * time.Millisecond)
+	var still uint64
+	if err := record.Lookup(tuple, &still); err != nil {
+		t.Errorf("the record of the addresses is gone: %v", err)
+	}
+	stop()
+}

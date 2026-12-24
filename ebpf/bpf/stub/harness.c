@@ -19,6 +19,14 @@
 //                      addresses turned ambiguous
 //   stale read, marker a read that holds an entry which no longer holds, while
 //                      another CPU wrote the marker of an ambiguity
+//   ambiguous, after compare  the ambiguity is published inside the helper
+//                      that removes an entry, after the comparison and before
+//                      the removal; a third connection registers afterwards
+//   close, after compare  the same, in the cleanup that runs when a
+//                      connection ends
+//   stale read, new owner  another CPU ends the connection and a new one
+//                      registers while the read removes the entry
+//   record full       the record of the addresses claimed twice is full
 //
 // Build: cc -std=gnu11 -I stub -o harness stub/harness.c   (see stub_test.go)
 
@@ -47,7 +55,7 @@ struct socket {
 
 static struct net net;
 static struct net_device dev;
-static struct sock sk, other;
+static struct sock sk, other, third;
 static struct socket sockobj;
 static struct cred cred;
 static struct sk_buff out_skb, in_skb;
@@ -99,6 +107,9 @@ static void scene(void)
 	map_init(&npd_pids, sizeof(__u32), sizeof(struct proc), 8);
 	map_init(&npd_lost, sizeof(__u32), sizeof(__u64), 4);
 	map_init(&npd_unparsed, sizeof(__u32), sizeof(__u64), 4);
+#ifdef NPD_AMBIGUOUS_STATE
+	map_init(&npd_ambiguous, sizeof(struct tuple), sizeof(__u64), 64);
+#endif
 
 	memset(&net, 0, sizeof(net));
 	memset(&dev, 0, sizeof(dev));
@@ -324,6 +335,164 @@ static void scenario_stale_delete(void)
 	check("stale read, marker", now && now->id == 0, "the marker of the ambiguity survives");
 }
 
+/* A connection that registers the same addresses as an earlier one. */
+static void claim_again(__u16 port, struct sock *s)
+{
+	struct tuple t = tuple_key(port);
+	__u64 key = (__u64)s;
+	struct conn *c;
+
+	socket_setup(s, port, 443);
+	npd_state(s, 7, 2); /* CLOSE -> SYN_SENT */
+	c = bpf_map_lookup_elem(&npd_conns, &key);
+	if (c)
+		index_tuple(c, s, &t);
+}
+
+/* Another CPU publishes the ambiguity while a caller is inside the helper
+ * that removes an entry: after its comparison, before its removal. */
+static __u16 interleaved_port;
+static struct sock *interleaved_socket;
+static bool interleaved_done;
+static bool interleaved_ends;
+
+static void publish_at_delete(void *map, const void *key)
+{
+	struct tuple t = tuple_key(interleaved_port);
+
+	if (interleaved_done || map != (void *)&npd_tuples || memcmp(key, &t, sizeof(t)))
+		return;
+	interleaved_done = true;
+	if (interleaved_ends) {
+		/* The connection whose entry is being removed ends meanwhile. */
+		__u64 owner_key = (__u64)&sk;
+		struct conn *owner = bpf_map_lookup_elem(&npd_conns, &owner_key);
+
+		if (owner)
+			forget_tuple(&t, owner->id);
+	}
+	claim_again(interleaved_port, interleaved_socket);
+}
+
+/* A read found the entry stale and removes it; the ambiguity is published in
+ * between, and a third connection registers the addresses afterwards. */
+static void scenario_compare_then_delete(void)
+{
+	__u64 sk_key = (__u64)&sk;
+	struct conn *c;
+
+	nemitted = npool = 0;
+	open_connection(&sk, 40008, 443);
+	c = bpf_map_lookup_elem(&npd_conns, &sk_key);
+	if (!c) {
+		check("ambiguous, after compare", false, "the owner was not registered");
+		return;
+	}
+	c->cookie ^= 0xff; /* the entry no longer describes the socket */
+
+	interleaved_port = 40008;
+	interleaved_socket = &other;
+	interleaved_ends = false;
+	interleaved_done = false;
+	on_delete = publish_at_delete;
+	answer(&sk, 0x12); /* the read removes the entry it found stale */
+	on_delete = NULL;
+	if (!interleaved_done) {
+		check("ambiguous, after compare", false, "the ambiguity was not published");
+		return;
+	}
+
+	claim_again(40008, &third); /* a third connection registers the addresses */
+	answer(&sk, 0x12);
+	check("ambiguous, after compare", events_of_kind(EV_RX) == 0,
+	      "the third connection does not get them alone");
+	check("ambiguous, told", events_of_kind(EV_AMBIGUOUS) >= 1, "the owners are told");
+}
+
+/* The same in the cleanup that runs when a connection ends. */
+static void scenario_close_after_compare(void)
+{
+	nemitted = npool = 0;
+	open_connection(&sk, 40009, 443);
+
+	interleaved_port = 40009;
+	interleaved_socket = &other;
+	interleaved_ends = false;
+	interleaved_done = false;
+	on_delete = publish_at_delete;
+	npd_state(&sk, 2, 7); /* ESTABLISHED -> CLOSE */
+	on_delete = NULL;
+	if (!interleaved_done) {
+		check("close, after compare", false, "the ambiguity was not published");
+		return;
+	}
+
+	claim_again(40009, &third);
+	answer(&sk, 0x12);
+	check("close, after compare", events_of_kind(EV_RX) == 0,
+	      "the third connection does not get them alone");
+}
+
+/* While the read is inside the helper, another CPU ends the connection and a
+ * new one registers the addresses: the read must not remove what the new
+ * owner wrote, and nobody gets the addresses alone. */
+static void scenario_delete_newer_owner(void)
+{
+	__u64 sk_key = (__u64)&sk;
+	struct conn *c;
+
+	nemitted = npool = 0;
+	open_connection(&sk, 40011, 443);
+	c = bpf_map_lookup_elem(&npd_conns, &sk_key);
+	if (!c) {
+		check("stale read, new owner", false, "the owner was not registered");
+		return;
+	}
+	c->cookie ^= 0xff; /* the entry no longer describes the socket */
+
+	interleaved_port = 40011;
+	interleaved_socket = &other;
+	interleaved_ends = true;
+	interleaved_done = false;
+	on_delete = publish_at_delete;
+	answer(&sk, 0x12); /* the read removes the entry it found stale */
+	on_delete = NULL;
+	if (!interleaved_done) {
+		check("stale read, new owner", false, "the other CPU did not run");
+		return;
+	}
+
+	claim_again(40011, &third);
+	answer(&sk, 0x12);
+	check("stale read, new owner", events_of_kind(EV_RX) == 0,
+	      "the read does not remove the entry of a new owner");
+}
+
+#ifdef NPD_AMBIGUOUS_STATE
+/* The record of the addresses claimed twice is full: the entry of the index
+ * still says so, and no connection gets the addresses alone. */
+static void scenario_record_full(void)
+{
+	struct tuple key = tuple_key(40010);
+	struct index *now;
+
+	nemitted = npool = 0;
+	for (unsigned port = 41000; port < 41064; port++) {
+		struct tuple t = tuple_key(port);
+		__u64 v = 1;
+
+		bpf_map_update_elem(&npd_ambiguous, &t, &v, BPF_ANY);
+	}
+	open_connection(&sk, 40010, 443);
+	claim_again(40010, &other); /* the record cannot be written any more */
+	claim_again(40010, &third);
+	answer(&sk, 0x12);
+	now = bpf_map_lookup_elem(&npd_tuples, &key);
+	check("record full", events_of_kind(EV_RX) == 0 && now && now->id == 0,
+	      "the entry of the index still says so");
+}
+#endif
+
 int main(void)
 {
 	scene();
@@ -339,6 +508,12 @@ int main(void)
 	scenario_in_flight();
 #endif
 	scenario_stale_delete();
+	scenario_compare_then_delete();
+	scenario_close_after_compare();
+	scenario_delete_newer_owner();
+#ifdef NPD_AMBIGUOUS_STATE
+	scenario_record_full();
+#endif
 	printf("%s\n", failures ? "FAILED" : "PASS");
 	return failures ? 1 : 0;
 }

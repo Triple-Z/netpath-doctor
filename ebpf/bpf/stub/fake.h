@@ -124,6 +124,8 @@ long bpf_map_update_elem(void *map, const void *key, const void *value, long fla
 	return 0;
 }
 
+static void (*on_delete)(void *map, const void *key);
+
 long bpf_map_delete_elem(void *map, const void *key)
 {
 	struct fakemap *m = fake(map);
@@ -131,6 +133,10 @@ long bpf_map_delete_elem(void *map, const void *key)
 
 	if (!m)
 		return -1;
+	// A scheduling point inside the helper that removes an element: another
+	// CPU may run here, between the comparison a caller made and the removal.
+	if (on_delete)
+		on_delete(map, key);
 	i = slot_of(m, key);
 	if (i < 0)
 		return -2; /* ENOENT */
