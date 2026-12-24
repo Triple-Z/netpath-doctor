@@ -90,6 +90,15 @@ func TestReportAmbiguousAndAfterClose(t *testing.T) {
 	if !f.Ambiguous || Failed(f) {
 		t.Errorf("%+v", f)
 	}
+	// What the address index attributed before the addresses were claimed
+	// twice may belong to the other connection: no fact of a packet is kept.
+	drop := Event{Kind: KindDrop, TS: 1001 * ms, Conn: 1, Reason: "NETFILTER_DROP", IfIndex: 2, Dir: DirEgress,
+		Src: client, Dst: server}
+	f = one(t, capture(open(1, 7, server), packet(KindTX, 1, FlagSYN, 2), packet(KindRX, 1, FlagRST, 2),
+		drop, amb, state(1, 2, StateClose, 0, 0, 1010)))
+	if !f.Ambiguous || f.ReplySeen || f.ReplyIface != "" || f.ReplyIfIndex != 0 || f.Reset != "" || len(f.Drops) != 0 {
+		t.Errorf("%+v", f)
+	}
 	// A late event must not change the connection any more.
 	late := state(1, 4, StateClose, 0, 0, 1100)
 	f = one(t, capture(open(1, 7, server), state(1, 2, StateClose, 0, 0, 1010),

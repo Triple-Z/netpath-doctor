@@ -435,7 +435,8 @@ type KernelFlow struct {
 	ReplySeen    bool `json:"reply_seen"`
 	ReplyIfIndex int  `json:"reply_ifindex,omitempty"`
 	// Ambiguous says that two connections claim the addresses of this one, so
-	// an answer could not be told apart: "not seen" proves nothing for it.
+	// an answer could not be told apart: no fact of a packet is kept for it,
+	// and "not seen" proves nothing either.
 	Ambiguous bool   `json:"ambiguous"`
 	Reset     string `json:"reset"` // received | sent
 	SameNetNS bool   `json:"same_netns"`

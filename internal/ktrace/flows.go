@@ -192,6 +192,17 @@ func (f *flow) finish(end int64, incomplete bool) model.KernelFlow {
 	if f.wireDst != "" && f.wireDst != f.RemoteAddr {
 		f.WireAddr = f.wireDst
 	}
+	if f.Ambiguous {
+		// Two connections claim these addresses, so what the address index
+		// attributed may belong to the other one. No fact of a packet is
+		// kept: the report says that the addresses are claimed twice, and
+		// nothing else about the packets.
+		f.ReplySeen, f.ReplyIface, f.ReplyIfIndex = false, "", 0
+		if f.Reset == ResetReceived {
+			f.Reset = ""
+		}
+		f.Drops = nil
+	}
 	sort.SliceStable(f.Drops, func(i, j int) bool { return f.Drops[i].Count > f.Drops[j].Count })
 	return f.KernelFlow
 }
