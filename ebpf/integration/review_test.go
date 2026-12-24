@@ -171,8 +171,14 @@ func TestPIDReuse(t *testing.T) {
 	must(t, first.Process.Kill())
 	_ = first.Wait() // it reports the signal it was killed with
 
-	// The next process gets the PID of the first one.
-	must(t, os.WriteFile("/proc/sys/kernel/ns_last_pid", []byte(strconv.Itoa(pid-1)), 0o644))
+	// The next process gets the PID of the first one. Only a kernel built with
+	// CONFIG_CHECKPOINT_RESTORE can be told which PID to hand out.
+	if _, err := os.Stat("/proc/sys/kernel/ns_last_pid"); err != nil {
+		t.Skipf("this kernel cannot force a PID: %v", err)
+	}
+	if err := os.WriteFile("/proc/sys/kernel/ns_last_pid", []byte(strconv.Itoa(pid-1)), 0o644); err != nil {
+		t.Skipf("this kernel cannot force a PID: %v", err)
+	}
 	second, run2 := spawn()
 	if second.Process.Pid != pid {
 		t.Skipf("no PID reuse: %d and %d", pid, second.Process.Pid)
