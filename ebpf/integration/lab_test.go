@@ -385,6 +385,24 @@ func (l *lab) nftDrop(ns netns.NsHandle, hook *nftables.ChainHook, port uint16) 
 	l.nft(ns, nftables.ChainTypeFilter, hook, nftables.ChainPriorityFilter, port, &expr.Verdict{Kind: expr.VerdictDrop})
 }
 
+// nftDrop6 is the same for IPv6.
+func (l *lab) nftDrop6(ns netns.NsHandle, hook *nftables.ChainHook, port uint16) {
+	l.t.Helper()
+	c, err := nftables.New(nftables.WithNetNSFd(int(ns)))
+	must(l.t, err)
+	tb := c.AddTable(&nftables.Table{Family: nftables.TableFamilyIPv6, Name: "npd6"})
+	ch := c.AddChain(&nftables.Chain{Name: "c", Table: tb, Type: nftables.ChainTypeFilter, Hooknum: hook,
+		Priority: nftables.ChainPriorityFilter})
+	c.AddRule(&nftables.Rule{Table: tb, Chain: ch, Exprs: []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.BigEndian.AppendUint16(nil, port)},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	}})
+	must(l.t, c.Flush())
+}
+
 // tun creates a TUN device in ns.
 func (l *lab) tun(ns netns.NsHandle, name, cidr string) (fd int) {
 	l.t.Helper()
