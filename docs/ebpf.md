@@ -147,6 +147,14 @@ rates reached about 160,000 per second.
 The CPU figures include writing and reading the event stream, which the
 prototype measurement left out.
 
+Measured through the normal command line on the local arm64 virtual machine: a
+60 s `--watch` window of a process that opened about 2,800 connections per
+second while an `iperf3` stream kept the machine busy. It took 16 s of CPU in
+60 s and 471 MB of memory at its peak, and it recorded 166,667 connections, two
+of them without a usable outcome. A trace keeps 500,000 events and no more, so
+the 6.5 million events after that are counted as lost, and the "not seen"
+conclusions are switched off from the first lost event on.
+
 ## Where it works
 
 Supported: **Linux 6.1 and later on amd64 and arm64**, with BTF. Older kernels
