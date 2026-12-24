@@ -507,3 +507,266 @@ func TestAmbiguousAddresses(t *testing.T) {
 		t.Errorf("%d answers were attributed", rx)
 	}
 }
+
+// tupleOf is the key of the address index for a connection that was opened
+// with this event.
+func tupleOf(e ktrace.Event) bpf.KtraceTuple {
+	host, port := func(s string) (net.IP, uint16) {
+		h, p, err := net.SplitHostPort(s)
+		if err != nil {
+			return nil, 0
+		}
+		n, _ := strconv.Atoi(p)
+		return net.ParseIP(h), uint16(n)
+	}(e.Src)
+	peer, peerPort := func(s string) (net.IP, uint16) {
+		h, p, err := net.SplitHostPort(s)
+		if err != nil {
+			return nil, 0
+		}
+		n, _ := strconv.Atoi(p)
+		return net.ParseIP(h), uint16(n)
+	}(e.Dst)
+	t := bpf.KtraceTuple{Family: 4, Sport: port, Dport: peerPort}
+	copy(t.Saddr[:4], host.To4())
+	copy(t.Daddr[:4], peer.To4())
+	return t
+}
+
+// sendTCP sends a TCP packet with the given flags from the second namespace to
+// the first one.
+func sendTCP(t *testing.T, l *lab, from, to string, flags byte, body int) {
+	t.Helper()
+	host, port, _ := net.SplitHostPort(from)
+	peer, peerPort, _ := net.SplitHostPort(to)
+	src, _ := strconv.Atoi(port)
+	dst, _ := strconv.Atoi(peerPort)
+	p := make([]byte, 20+20+body)
+	p[0] = 0x45
+	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	p[8], p[9] = 64, 6
+	copy(p[12:16], net.ParseIP(host).To4())
+	copy(p[16:20], net.ParseIP(peer).To4())
+	tcp := p[20:]
+	binary.BigEndian.PutUint16(tcp[0:], uint16(src))
+	binary.BigEndian.PutUint16(tcp[2:], uint16(dst))
+	if len(tcp) >= 14 {
+		tcp[12], tcp[13] = 5<<4, flags
+	}
+	var a [4]byte
+	copy(a[:], net.ParseIP(peer).To4())
+	var err error
+	l.in(l.b, func() {
+		var fd int
+		if fd, err = unix.Socket(unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_RAW); err != nil {
+			return
+		}
+		defer unix.Close(fd)
+		err = unix.Sendto(fd, p, 0, &unix.SockaddrInet4{Addr: a})
+	})
+	must(t, err)
+}
+
+// An entry of the address index whose connection is gone, or whose socket is
+// another one by now, attributes nothing: neither an answer nor a drop.
+func TestStaleIndexAttributesNothing(t *testing.T) {
+	l := newLab(t)
+	l.listen(l.b, serverIP, 7802)
+	tr, err := tracer.Open(tracer.Config{Mode: ktrace.ModeProbe, PIDs: []int{os.Getpid()}})
+	must(t, err)
+	defer tr.Close()
+	if m := tr.Missing(); m != nil {
+		t.Fatalf("hooks are missing: %v (features %v)", m, tr.Features())
+	}
+	events, stop := eventsOf(tr)
+	conns := tr.Collection().Maps["npd_conns"]
+	index := tr.Collection().Maps["npd_tuples"]
+	drain := func() (rx, drops int) {
+		for {
+			select {
+			case e := <-events:
+				switch e.Kind {
+				case ktrace.KindRX:
+					rx++
+				case ktrace.KindDrop:
+					drops++
+				}
+			case <-time.After(400 * time.Millisecond):
+				return rx, drops
+			}
+		}
+	}
+	open := func(port int) (int, ktrace.Event) {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		must(t, err)
+		must(t, unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1))
+		must(t, unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: [4]byte{198, 51, 100, 1}}))
+		if err := unix.Connect(fd, &unix.SockaddrInet4{Port: 7802, Addr: [4]byte{198, 51, 100, 2}}); err != unix.EINPROGRESS {
+			t.Fatalf("connect: %v", err)
+		}
+		var syn ktrace.Event
+		deadline := time.After(5 * time.Second)
+		for syn.Kind == "" {
+			select {
+			case e := <-events:
+				if e.Kind == ktrace.KindTX && e.Flags&ktrace.FlagSYN != 0 {
+					syn = e
+				}
+			case <-deadline:
+				t.Fatal("the SYN was not seen")
+			}
+		}
+		return fd, syn
+	}
+
+	// While the entry is the one of this connection, an answer and its drop
+	// are both attributed.
+	fd, syn := open(40001)
+	drain()                                        // what the handshake itself produced
+	l.nftDrop(l.a, nftables.ChainHookInput, 40001) // answers are dropped here
+	sendTCP(t, l, syn.Dst, syn.Src, 0x04, 0)       // RST
+	if rx, drops := drain(); rx != 1 || drops != 1 {
+		t.Fatalf("valid entry: %d answers, %d drops, want 1 and 1", rx, drops)
+	}
+
+	// The socket memory now serves another connection.
+	key, c := entryOf(t, tr, syn.Conn)
+	c.Cookie = 0xdeadbeef
+	must(t, conns.Put(key, c))
+	sendTCP(t, l, syn.Dst, syn.Src, 0x04, 0)
+	if rx, drops := drain(); rx != 0 || drops != 0 {
+		t.Errorf("stale entry: %d answers, %d drops, want none", rx, drops)
+	}
+	var ix bpf.KtraceIndex
+	if err := index.Lookup(tupleOf(syn), &ix); err == nil {
+		t.Error("the index entry of a stale connection is still there")
+	}
+	unix.Close(fd)
+
+	// The connection is gone from the table, the index entry stays. The first
+	// address is in TIME_WAIT, so this one uses another.
+	l.nftDrop(l.a, nftables.ChainHookInput, 40002)
+	fd, syn = open(40002)
+	drain()
+	key, _ = entryOf(t, tr, syn.Conn)
+	must(t, conns.Delete(key))
+	sendTCP(t, l, syn.Dst, syn.Src, 0x04, 0)
+	if rx, drops := drain(); rx != 0 || drops != 0 {
+		t.Errorf("entry without a connection: %d answers, %d drops, want none", rx, drops)
+	}
+	if err := index.Lookup(tupleOf(syn), &ix); err == nil {
+		t.Error("the index entry without a connection is still there")
+	}
+	unix.Close(fd)
+	stop()
+}
+
+// A packet that is known to be TCP but whose header does not fit into the
+// linear part is counted as unreadable, and nothing is attributed.
+func TestShortPacket(t *testing.T) {
+	l := newLab(t)
+	tr, err := tracer.Open(tracer.Config{Mode: ktrace.ModeProbe, PIDs: []int{os.Getpid()}})
+	must(t, err)
+	defer tr.Close()
+	if m := tr.Missing(); m != nil {
+		t.Fatalf("hooks are missing: %v (features %v)", m, tr.Features())
+	}
+	events, stop := eventsOf(tr)
+	before, err := tr.Unparsed()
+	must(t, err)
+	// 20 bytes of IPv4 that say TCP, and four bytes of what should be a TCP
+	// header: 14 are needed.
+	sendTCP(t, l, serverIP+":7803", clientIP+":40002", 0x12, -16)
+	time.Sleep(300 * time.Millisecond)
+	after, err := tr.Unparsed()
+	must(t, err)
+	if after <= before {
+		t.Errorf("unreadable packets: %d before, %d after", before, after)
+	}
+	stop()
+	for e := range events {
+		if e.Kind == ktrace.KindRX || e.Kind == ktrace.KindDrop {
+			t.Errorf("attributed: %+v", e)
+		}
+	}
+}
+
+// When the address index is full, the addresses of a connection cannot be
+// registered: its answers must not be attributed, and the trace says so.
+func TestFullIndexAttributesNothing(t *testing.T) {
+	l := newLab(t)
+	l.listen(l.b, serverIP, 7804)
+	tr, err := tracer.Open(tracer.Config{Mode: ktrace.ModeProbe, PIDs: []int{os.Getpid()}})
+	must(t, err)
+	defer tr.Close()
+	if m := tr.Missing(); m != nil {
+		t.Fatalf("hooks are missing: %v (features %v)", m, tr.Features())
+	}
+	index := tr.Collection().Maps["npd_tuples"]
+	filled := 0
+	for i := 0; i < 2048; i++ { // the table holds 1024 entries
+		k := bpf.KtraceTuple{Family: 4, Sport: uint16(20000 + i), Dport: 9}
+		copy(k.Saddr[:4], net.ParseIP("203.0.113.7").To4())
+		copy(k.Daddr[:4], net.ParseIP("203.0.113.8").To4())
+		if err := index.Put(k, bpf.KtraceIndex{Id: 1, Sk: 0}); err != nil {
+			break
+		}
+		filled++
+	}
+	t.Logf("the index holds %d entries", filled)
+	events, stop := eventsOf(tr)
+	fd := dial(t, serverIP, 7804)
+	defer unix.Close(fd)
+	// What comes before the SYN is kept: an address that cannot be registered
+	// is reported with the packet that tried.
+	var syn ktrace.Event
+	var before []ktrace.Event
+	deadline := time.After(5 * time.Second)
+	for syn.Kind == "" {
+		select {
+		case e := <-events:
+			if e.Kind == ktrace.KindTX && e.Flags&ktrace.FlagSYN != 0 {
+				syn = e
+				break
+			}
+			before = append(before, e)
+		case <-deadline:
+			t.Fatal("the SYN was not seen")
+		}
+	}
+	var ix bpf.KtraceIndex
+	if err := index.Lookup(tupleOf(syn), &ix); err == nil {
+		t.Errorf("the addresses were registered although the index is full: %+v", ix)
+	}
+	sendTCP(t, l, syn.Dst, syn.Src, 0x12, 0) // SYN-ACK
+	rx, ambiguous := 0, 0
+	for _, e := range before {
+		if e.Kind == ktrace.KindAmbiguous {
+			ambiguous++
+		}
+	}
+	deadline = time.After(500 * time.Millisecond)
+	for {
+		select {
+		case e := <-events:
+			switch e.Kind {
+			case ktrace.KindRX:
+				rx++
+			case ktrace.KindAmbiguous:
+				ambiguous++
+			}
+		case <-deadline:
+			stop()
+			if rx != 0 {
+				t.Errorf("%d answers were attributed although the addresses are not registered", rx)
+			}
+			if ambiguous == 0 {
+				t.Error("the connection was not marked")
+			}
+			if lost, err := tr.Lost(); err != nil || lost == 0 {
+				t.Errorf("lost events: %d (%v)", lost, err)
+			}
+			return
+		}
+	}
+}
