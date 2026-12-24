@@ -98,15 +98,20 @@ observation was complete.
 - Every connection is bound to the identity the kernel gives its socket, and to
   its namespace, its owner and both of its addresses. When the kernel reuses
   the memory of a socket for another connection, the old entry is dropped at
-  once: state changes, sent packets and dropped packets all check it.
+  once: state changes, sent packets and dropped packets all check it. The
+  entries of the address index name their socket as well and are checked before
+  an answer or a drop is attributed; an entry that does not hold is dropped and
+  attributes nothing.
 - TCP packets that cannot be read (a fragment that is not the first one, more
-  than four IPv6 extension headers) are counted in `unparsed_packets`; like lost
-  events they switch the "not seen" conclusions off. Software VLAN tags and up
-  to four IPv6 extension headers are read.
+  than four IPv6 extension headers, a header outside the linear part) are
+  counted in `unparsed_packets`; like lost events they switch the "not seen"
+  conclusions off. Software VLAN tags and up to four IPv6 extension headers are
+  read, and no read leaves the linear part of the packet.
 - When two connections claim the same addresses (on different devices, in
   different routing domains or namespaces), the index says so and keeps saying
-  so; a third one does not get it back. Those connections carry `ambiguous` in
-  the report, and their "not seen" conclusions are switched off.
+  so; a third one does not get it back. Losing the registration to another CPU,
+  or a full index, is treated the same way. Those connections carry `ambiguous`
+  in the report, and their "not seen" conclusions are switched off.
 - `--redact` covers all new fields.
 
 ## Overhead
@@ -163,8 +168,10 @@ conclusions are switched off from the first lost event on.
 
 ## Where it works
 
-Supported: **Linux 6.1 and later on amd64 and arm64**, with BTF. Older kernels
-from 5.8 on may work in part and are not tested. What counts is what the kernel
+Supported: **Linux 6.1 and later on amd64 and arm64**, with BTF. Kernels from
+5.12 to 6.0 are not tested and are expected to work (the kernel offers the
+socket cookie to tracing programs since 5.12); 5.8 to 5.11 lack that helper and
+degrade to `kernel_unsupported` as a whole. What counts is what the kernel
 offers, not its version number.
 
 | Environment | State |
@@ -205,14 +212,16 @@ Whenever something is missing, the normal diagnosis runs unchanged and
   structure (native XDP) are invisible.
 - The sending hook only proves that a packet was handed to the driver of a
   device, not that it left the machine.
-- A fragment that is not the first one, and a TCP packet behind more than four
-  IPv6 extension headers, cannot be read: they are counted in
-  `unparsed_packets` and switch the "not seen" conclusions off.
-- Addresses that two connections claim are not attributed to either of them;
-  those connections carry `ambiguous`.
+- A fragment that is not the first one, a TCP packet behind more than four IPv6
+  extension headers and a header outside the linear part cannot be read: they
+  are counted in `unparsed_packets` and switch the "not seen" conclusions off.
+- Addresses that two connections claim, or that could not be registered, are
+  not attributed to either of them; those connections carry `ambiguous`.
 - The process instance is compared with the start time of `/proc`, which the
   kernel converts with 100 ticks per second; only amd64 and arm64 are
-  supported.
+  supported. The 10 ms granularity means that a reuse within one tick can still
+  be accepted, and a helper in a time namespace with a non-zero boottime offset
+  can reject a legitimate process. Both end in "nothing is attributed".
 - The outer packets of a tunnel are a different connection and are not linked to
   the inner one.
 - The drop reasons `PKT_TOO_BIG` and `IP_OUTNOROUTES` lead to a conclusion but

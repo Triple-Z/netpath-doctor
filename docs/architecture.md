@@ -502,6 +502,13 @@ Details that are easy to get wrong:
   and both of its addresses, and is checked in the state, sending and dropping
   hooks alike; an entry whose socket memory serves another connection is
   dropped. The process is bound to the start time of its group leader.
+- The entries of the address index name their socket and are checked the same
+  way before an answer or a drop is attributed: an entry of a connection that is
+  gone, or whose socket is another one, is dropped and attributes nothing. A
+  registration that loses to another CPU, or a full index, makes the addresses
+  ambiguous like a second owner.
+- Reads never leave the linear part of a packet (`len - data_len`); a header
+  that is not there is counted as unreadable.
 - Packets that cannot be read (a fragment that is not the first one, more than
   four IPv6 extension headers) are counted. While that count is above zero,
   absence proves nothing, exactly as after a lost event.
