@@ -95,8 +95,11 @@ struct conn {
 	__u64 id;
 	struct tuple wire;	// of the first SYN; family 0 until then
 	struct tuple sock;	// as the socket sees it, when NAT changed the packet
+	__u32 open_family;	// the peer of the socket when it was opened
+	__u16 open_dport;
+	__u8 open_daddr[16];
 	__u8 simopen;		// went through SYN_RECV: an active simultaneous open
-	__u8 pad[7];
+	__u8 pad[5];
 };
 
 struct {
@@ -194,6 +197,33 @@ static __always_inline void submit(struct event *e)
 				      BPF_RB_FORCE_WAKEUP : BPF_RB_NO_WAKEUP);
 }
 
+// peer_of reads the address and port the socket is connected to.
+static __always_inline void peer_of(struct sock *sk, __u32 *family, __u16 *dport, __u8 *daddr)
+{
+	*dport = bpf_ntohs(sk->__sk_common.skc_dport);
+	if (sk->__sk_common.skc_family == 2) {
+		*family = 4;
+		BPF_CORE_READ_INTO((__be32 *)daddr, sk, __sk_common.skc_daddr);
+	} else {
+		*family = 6;
+		BPF_CORE_READ_INTO((struct in6_addr *)daddr, sk, __sk_common.skc_v6_daddr);
+	}
+}
+
+// same_socket reports whether sk is still the socket that was opened. The
+// kernel reuses socket memory for other connections, in this namespace and in
+// others; those have another peer.
+static __always_inline bool same_socket(struct sock *sk, const struct conn *c)
+{
+	__u8 daddr[16] = {};
+	__u32 family;
+	__u16 dport;
+
+	peer_of(sk, &family, &dport, daddr);
+	return family == c->open_family && dport == c->open_dport &&
+	       !__builtin_memcmp(daddr, c->open_daddr, sizeof(daddr));
+}
+
 static __always_inline void sock_addrs(struct sock *sk, struct event *e)
 {
 	e->sport = sk->__sk_common.skc_num;
@@ -278,6 +308,7 @@ static __always_inline int open_conn(struct sock *sk, int oldstate)
 		forget_tuple(&old->sock, old->id);
 	}
 	c.id = __sync_fetch_and_add(&last_id, 1) + 1;
+	peer_of(sk, &c.open_family, &c.open_dport, c.open_daddr);
 	if (bpf_map_update_elem(&npd_conns, &key, &c, BPF_ANY)) {
 		count_lost();
 		return 0;
@@ -305,19 +336,23 @@ int BPF_PROG(npd_state, struct sock *sk, int oldstate, int newstate)
 
 	if (newstate == TCP_SYN_SENT)
 		return open_conn(sk, oldstate);
-	if (newstate == TCP_SYN_RECV) {
-		// An accepted connection is never followed and has no entry. A
-		// socket that has one is an active simultaneous open, which stays.
-		c = bpf_map_lookup_elem(&npd_conns, &key);
-		if (c)
-			c->simopen = 1;
-		return 0;
-	}
-	if (newstate != TCP_ESTABLISHED && newstate != TCP_CLOSE)
+	if (newstate != TCP_SYN_RECV && newstate != TCP_ESTABLISHED && newstate != TCP_CLOSE)
 		return 0;
 	c = bpf_map_lookup_elem(&npd_conns, &key);
 	if (!c)
 		return 0;
+	// The entry may belong to a connection whose end was missed and whose
+	// memory now serves another one.
+	if (!same_socket(sk, c)) {
+		forget(sk);
+		return 0;
+	}
+	if (newstate == TCP_SYN_RECV) {
+		// An accepted connection has no entry; a socket that has one is an
+		// active simultaneous open, which stays.
+		c->simopen = 1;
+		return 0;
+	}
 	if (newstate == TCP_ESTABLISHED && oldstate != TCP_SYN_SENT &&
 	    !(oldstate == TCP_SYN_RECV && c->simopen)) {
 		forget(sk);
@@ -502,6 +537,10 @@ int BPF_PROG(npd_xmit, struct sk_buff *skb, struct net_device *dev)
 		count_unparsed();
 	if (rc != PARSE_OK || !(flags & (FLAG_SYN | FLAG_RST)))
 		return 0;
+	if (!same_socket(sk, c)) {
+		forget(sk);
+		return 0;
+	}
 	if (flags & FLAG_SYN)
 		remember_tuple(c, sk, &t);
 	emit_packet(EV_TX, c->id, &t, flags, dev->ifindex, 0, false);

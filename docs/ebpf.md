@@ -163,7 +163,7 @@ offers, not its version number.
 
 | Environment | State |
 | --- | --- |
-| 6.1 and current stable, amd64 and arm64 | every scenario tested in virtual machines |
+| 6.1 and current stable, amd64 and arm64 | every scenario tested in virtual machines; the VLAN reply only on the hosted runners and the local machine, because the kernels built here have no VLAN support |
 | 6.6, 6.12, 6.18 | loading and cleanup tested |
 | Ubuntu 22.04, 24.04, 26.04 (GitHub runners) | every scenario tested |
 | A local arm64 virtual machine (Ubuntu 24.04, kernel 6.8) | every scenario tested, lockdown excepted |

@@ -14,12 +14,16 @@ import (
 )
 
 type KtraceConn struct {
-	_       structs.HostLayout
-	Id      uint64
-	Wire    KtraceTuple
-	Sock    KtraceTuple
-	Simopen uint8
-	Pad     [7]uint8
+	_          structs.HostLayout
+	Id         uint64
+	Wire       KtraceTuple
+	Sock       KtraceTuple
+	OpenFamily uint32
+	OpenDport  uint16
+	OpenDaddr  [16]uint8
+	Simopen    uint8
+	Pad        [5]uint8
+	_          [4]byte
 }
 
 type KtraceEvent struct {

@@ -487,6 +487,9 @@ Details that are easy to get wrong:
   at that moment and is 0 again at `CLOSE`.
 - The kernel reuses socket memory at once. The programs number the connections
   and forget the socket when it closes; the address never leaves the kernel.
+  Every later state change compares the peer of the socket with the one it had
+  when it was opened, so an entry whose end was missed cannot take over another
+  connection.
 - Only sockets opened by the followed processes are entered in the table, and
   packets are matched against it. Traffic of others is never reported. The four
   UIDs of the process are checked again for every new connection, and a process

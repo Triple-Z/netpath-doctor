@@ -399,29 +399,45 @@ func sendFragment(t *testing.T, l *lab) error {
 // tag is in front of the IP header when the kernel has not removed it yet.
 func TestVLANReply(t *testing.T) {
 	l := newLab(t)
-	vlan := func(ns netns.NsHandle, parent, name, ip string) {
+	vlan := func(ns netns.NsHandle, parent, name, ip string) (err error) {
 		l.in(ns, func() {
-			p, err := netlink.LinkByName(parent)
-			must(t, err)
-			must(t, netlink.LinkAdd(&netlink.Vlan{
+			var p, k netlink.Link
+			if p, err = netlink.LinkByName(parent); err != nil {
+				return
+			}
+			if err = netlink.LinkAdd(&netlink.Vlan{
 				LinkAttrs: netlink.LinkAttrs{Name: name, ParentIndex: p.Attrs().Index},
 				VlanId:    100,
-			}))
-			k, err := netlink.LinkByName(name)
-			must(t, err)
-			must(t, netlink.LinkSetUp(k))
-			old, err := netlink.AddrList(p, netlink.FAMILY_V4)
-			must(t, err)
-			for _, a := range old {
-				must(t, netlink.AddrDel(p, &a))
+			}); err != nil {
+				return
 			}
-			ad, err := netlink.ParseAddr(ip + "/24")
-			must(t, err)
-			must(t, netlink.AddrAdd(k, ad))
+			if k, err = netlink.LinkByName(name); err != nil {
+				return
+			}
+			if err = netlink.LinkSetUp(k); err != nil {
+				return
+			}
+			var old []netlink.Addr
+			if old, err = netlink.AddrList(p, netlink.FAMILY_V4); err != nil {
+				return
+			}
+			for _, a := range old {
+				if err = netlink.AddrDel(p, &a); err != nil {
+					return
+				}
+			}
+			var ad *netlink.Addr
+			if ad, err = netlink.ParseAddr(ip + "/24"); err != nil {
+				return
+			}
+			err = netlink.AddrAdd(k, ad)
 		})
+		return err
 	}
-	vlan(l.a, "a1", "a1.100", clientIP)
-	vlan(l.b, "b1", "b1.100", serverIP)
+	if err := vlan(l.a, "a1", "a1.100", clientIP); err != nil {
+		t.Skipf("this kernel has no VLAN support: %v", err)
+	}
+	must(t, vlan(l.b, "b1", "b1.100", serverIP))
 	var hw net.HardwareAddr
 	l.in(l.b, func() {
 		k, err := netlink.LinkByName("b1")
