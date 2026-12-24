@@ -402,9 +402,12 @@ type KernelTrace struct {
 	// drop_reason, device_path.
 	Features []string `json:"features,omitempty"`
 	// LostEvents above 0 means "not seen" proves nothing.
-	LostEvents int64        `json:"lost_events"`
-	WindowMs   float64      `json:"window_ms"`
-	Flows      []KernelFlow `json:"flows,omitempty"`
+	LostEvents int64 `json:"lost_events"`
+	// UnparsedPackets counts TCP packets the programs could not read; above 0
+	// it means the same as lost events.
+	UnparsedPackets int64        `json:"unparsed_packets"`
+	WindowMs        float64      `json:"window_ms"`
+	Flows           []KernelFlow `json:"flows,omitempty"`
 }
 
 // KernelFlow is one TCP connection as the kernel saw it.
@@ -425,10 +428,14 @@ type KernelFlow struct {
 	DurationMs    float64 `json:"duration_ms"`
 	SynSent       int     `json:"syn_sent"`
 	Retransmits   int     `json:"retransmits"`
-	EgressIface   string  `json:"egress_iface"`
-	ReplyIface    string  `json:"reply_iface"`
-	Reset         string  `json:"reset"` // received | sent
-	SameNetNS     bool    `json:"same_netns"`
+	EgressIface string  `json:"egress_iface"`
+	ReplyIface  string  `json:"reply_iface"`
+	// ReplySeen says that an answer arrived on a network device. ReplyIfIndex
+	// is that device; both stay when its name can no longer be resolved.
+	ReplySeen    bool `json:"reply_seen"`
+	ReplyIfIndex int  `json:"reply_ifindex,omitempty"`
+	Reset        string `json:"reset"` // received | sent
+	SameNetNS    bool   `json:"same_netns"`
 
 	Drops []KernelDrop `json:"drops,omitempty"`
 }

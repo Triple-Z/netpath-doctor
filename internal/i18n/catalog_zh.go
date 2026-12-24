@@ -413,6 +413,7 @@ var zhCatalog = map[MsgID]string{
 	MsgKtraceOff:          "不可用：{reason}",
 	MsgKtracePartial:      "不完整：{reason}",
 	MsgKtraceLost:         "丢失了 {n} 个事件，所有“没看到”类结论已停用",
+	MsgKtraceUnparsed:     "有 {n} 个 TCP 数据包无法解析，所有“没看到”类结论已停用",
 	MsgKtraceWatch:        "{ms}ms 内新建 {n} 条 TCP 连接",
 	MsgKtraceNoFlows:      "观测期间没有新建 TCP 连接",
 	MsgKtraceNoFlowsMaybe: "没有记录到 TCP 连接，但本次观测不完整",
@@ -426,6 +427,7 @@ var zhCatalog = map[MsgID]string{
 	MsgKtraceDrop:         "本机丢弃 ×{n}：{reason}",
 	MsgKtraceOtherNetNS:   "其他网络命名空间",
 	MsgKtraceNoIface:      "（无网卡信息）",
+	MsgKtraceIfaceIndex:   "网卡 #{n}",
 	MsgKtraceTUNEvidence:  "；内核证据一致：SYN 与 SYN-ACK 都经过 {iface}",
 
 	"ktrace.outcome.established": "保持打开",
@@ -437,6 +439,7 @@ var zhCatalog = map[MsgID]string{
 	"ktrace.outcome.aborted":     "提前放弃",
 	"ktrace.outcome.failed":      "失败",
 	"ktrace.outcome.connecting":  "仍在连接",
+	"ktrace.outcome.unknown":     "未知",
 
 	"ktrace.reason.not_linux":          "eBPF 只能在 Linux 上使用",
 	"ktrace.reason.helper_not_found":   "没有找到辅助程序 netpath-doctor-ebpf",
@@ -454,7 +457,7 @@ var zhCatalog = map[MsgID]string{
 
 	"ktrace.hint.not_linux":          "在该平台上去掉 --ebpf 即可，其余结果是完整的",
 	"ktrace.hint.helper_not_found":   "从同一个 Release 安装 netpath-doctor-ebpf，放在 netpath-doctor 旁边，或用 --ebpf-helper 指定路径",
-	"ktrace.hint.helper_untrusted":   "以 root 运行时，只启动属主为 root 且他人不可写的辅助程序，例如放在 /usr/local/bin",
+	"ktrace.hint.helper_untrusted":   "以 root 运行时，只启动属主为 root、他人不可写、且所在目录只有 root 能改动的辅助程序，例如放在 /opt/netpath-doctor",
 	"ktrace.hint.version_mismatch":   "请从同一个 Release 安装这两个程序",
 	"ktrace.hint.no_permission":      "给辅助程序授予所需权能：sudo setcap cap_bpf,cap_perfmon+ep <netpath-doctor-ebpf 的路径>（撤销：sudo setcap -r <路径>）；非 root 运行时只能观测你自己用户的进程",
 	"ktrace.hint.no_btf":             "需要以 CONFIG_DEBUG_INFO_BTF 编译的内核",
@@ -479,9 +482,9 @@ var zhCatalog = map[MsgID]string{
 	"finding.KTRACE_LOCAL_DROP.detail":         "{mode} 探针到 {remote}：内核在本机丢弃了 {n} 个发出的数据包，原因 {reason}，网卡 {iface}",
 	"finding.KTRACE_LOCAL_DROP.detail.ingress": "{mode} 探针到 {remote}：回包已到达 {iface}，但内核在本机丢弃了 {n} 个数据包，原因 {reason}",
 
-	"finding.KTRACE_SYN_NO_REPLY.title":  "SYN 已离开本机，但没有任何回应",
-	"finding.KTRACE_SYN_NO_REPLY.detail": "{mode} 探针到 {remote}：已把 {syn} 个 SYN 交给 {egress}，没有收到回包，本机也没有丢包，问题在这张网卡之后",
-	"finding.KTRACE_SYN_NO_REPLY.action": "可以排除本机防火墙；请检查 {egress} 之后的环节：TUN 背后的程序、网关或远端防火墙",
+	"finding.KTRACE_SYN_NO_REPLY.title":  "SYN 已交给网卡，但没有收到任何回应",
+	"finding.KTRACE_SYN_NO_REPLY.detail": "{mode} 探针到 {remote}：已把 {syn} 个 SYN 交给 {egress}；观测点既没有记录到回包，也没有记录到本机丢包，问题在这张网卡之后，或在这些观测点覆盖不到的路径上",
+	"finding.KTRACE_SYN_NO_REPLY.action": "在观测点内丢包的本机规则不是原因；请检查 {egress} 之后的环节：TUN 背后的程序、网关或远端防火墙",
 
 	"finding.KTRACE_RST_RECEIVED.title":  "连接被 RST 拒绝",
 	"finding.KTRACE_RST_RECEIVED.detail": "{mode} 探针到 {remote}：RST 从 {reply} 进来",

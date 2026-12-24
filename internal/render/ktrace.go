@@ -37,6 +37,9 @@ func ktraceSection(r *model.Report, lang i18n.Lang) []Section {
 	if kt.LostEvents > 0 {
 		s.Items = append(s.Items, Item{Text: i18n.T(lang, i18n.MsgKtraceLost, i18n.Vars{"n": kt.LostEvents}), Level: LWarn})
 	}
+	if kt.UnparsedPackets > 0 {
+		s.Items = append(s.Items, Item{Text: i18n.T(lang, i18n.MsgKtraceUnparsed, i18n.Vars{"n": kt.UnparsedPackets}), Level: LWarn})
+	}
 	watch := r.Mode != "target"
 	if len(kt.Flows) == 0 {
 		id := i18n.MsgKtraceNoFlowsMaybe
@@ -97,9 +100,9 @@ func flowItem(kt *model.KernelTrace, f model.KernelFlow, lang i18n.Lang) Item {
 	}
 	switch {
 	case f.Reset == ktrace.ResetReceived:
-		add(i18n.MsgKtraceRST, i18n.Vars{"iface": f.ReplyIface})
-	case f.ReplyIface != "":
-		add(i18n.MsgKtraceReply, i18n.Vars{"iface": f.ReplyIface})
+		add(i18n.MsgKtraceRST, i18n.Vars{"iface": replyIface(lang, f)})
+	case f.ReplySeen:
+		add(i18n.MsgKtraceReply, i18n.Vars{"iface": replyIface(lang, f)})
 	}
 	if f.Retransmits > 0 {
 		add(i18n.MsgKtraceRetrans, i18n.Vars{"n": f.Retransmits})
@@ -114,4 +117,16 @@ func flowItem(kt *model.KernelTrace, f model.KernelFlow, lang i18n.Lang) Item {
 		it.Note += "  " + strings.Join(facts, i18n.T(lang, i18n.MsgListSep))
 	}
 	return it
+}
+
+// replyIface names the device an answer arrived on. When that device is gone,
+// its index is all that is left.
+func replyIface(lang i18n.Lang, f model.KernelFlow) string {
+	switch {
+	case f.ReplyIface != "":
+		return f.ReplyIface
+	case f.ReplyIfIndex != 0:
+		return i18n.T(lang, i18n.MsgKtraceIfaceIndex, i18n.Vars{"n": f.ReplyIfIndex})
+	}
+	return i18n.T(lang, i18n.MsgKtraceNoIface)
 }

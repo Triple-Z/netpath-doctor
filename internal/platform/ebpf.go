@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,7 +66,7 @@ func failedTrace(reason, text string) *Trace {
 }
 
 func startTrace(ctx context.Context, o TraceOptions, readyTimeout time.Duration) *Trace {
-	path, reason, err := findHelper(o.Helper, os.Geteuid() == 0)
+	path, file, reason, err := openHelper(o.Helper, os.Geteuid() == 0)
 	if err != nil {
 		return failedTrace(reason, err.Error())
 	}
@@ -78,21 +79,39 @@ func startTrace(ctx context.Context, o TraceOptions, readyTimeout time.Duration)
 		args = append(args, "-pids", strings.Join(ids, ","))
 	}
 	cmd := exec.Command(path, args...)
+	if file != nil {
+		// What was checked is what runs: the program is started from the
+		// descriptor it was checked on, which the child inherits as fd 3.
+		cmd = exec.Command("/proc/self/fd/3", args...)
+		cmd.ExtraFiles = []*os.File{file}
+	}
 	cmd.Env = []string{} // it needs nothing from ours, which may hold credentials
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		if file != nil {
+			file.Close()
+		}
 		return failedTrace(ktrace.ReasonLoadFailed, err.Error())
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		if file != nil {
+			file.Close()
+		}
 		return failedTrace(ktrace.ReasonLoadFailed, err.Error())
 	}
 	if err := cmd.Start(); err != nil {
+		if file != nil {
+			file.Close()
+		}
 		reason := ktrace.ReasonLoadFailed
 		if errors.Is(err, fs.ErrPermission) {
 			reason = ktrace.ReasonNoPermission
 		}
 		return failedTrace(reason, "cannot start the helper: "+err.Error())
+	}
+	if file != nil {
+		file.Close()
 	}
 	t := &Trace{cmd: cmd, stdin: stdin, done: make(chan struct{})}
 	first := make(chan ktrace.Message, 1)
@@ -129,10 +148,10 @@ func startTrace(ctx context.Context, o TraceOptions, readyTimeout time.Duration)
 // to first; the capture belongs to this goroutine until done is closed.
 func (t *Trace) read(r io.Reader, first chan<- ktrace.Message) {
 	defer close(t.done)
-	br := bufio.NewReader(r)
-	dec := json.NewDecoder(br)
+	br := bufio.NewReaderSize(r, 64*1024)
+	line, err := br.ReadBytes('\n')
 	var m ktrace.Message
-	if err := dec.Decode(&m); err != nil {
+	if err != nil || json.Unmarshal(line, &m) != nil {
 		close(first)
 		return
 	}
@@ -148,10 +167,23 @@ func (t *Trace) read(r io.Reader, first chan<- ktrace.Message) {
 	}
 	first <- m
 	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) == 0 && err != nil {
+			return // the end of the stream
+		}
+		// Beyond the cap an event only counts: decoding it would cost more
+		// than keeping it.
+		if len(t.capture.Events) >= maxTraceEvents && bytes.Contains(line, eventType) {
+			t.capture.Lost++
+			if err != nil {
+				return
+			}
+			continue
+		}
 		var m ktrace.Message
-		if err := dec.Decode(&m); err != nil {
-			// The end of the stream, or something that is not our protocol.
-			// Either way nothing after it can be trusted.
+		if json.Unmarshal(line, &m) != nil {
+			// Something that is not our protocol: nothing after it can be
+			// trusted.
 			_, _ = io.Copy(io.Discard, br)
 			return
 		}
@@ -159,18 +191,25 @@ func (t *Trace) read(r io.Reader, first chan<- ktrace.Message) {
 		case m.Type == ktrace.TypeEvent && m.Event != nil:
 			if len(t.capture.Events) >= maxTraceEvents {
 				t.capture.Lost++
-				continue
+				break
 			}
 			t.capture.Events = append(t.capture.Events, *m.Event)
 		case m.Type == ktrace.TypeSummary:
 			t.clean = true
 			t.capture.Lost += m.Lost
+			t.capture.Unparsed += m.Unparsed
 			t.capture.End = m.Now
 		case m.Type == ktrace.TypeError:
 			t.capture.ReasonCode, t.capture.Err = ktrace.KnownReason(m.ReasonCode), oneLine(m.Error)
 		}
+		if err != nil {
+			return
+		}
 	}
 }
+
+// eventType marks the lines of the stream that carry an event.
+var eventType = []byte(`"type":"event"`)
 
 // Running reports whether the helper got ready.
 func (t *Trace) Running() bool { return t.cmd != nil }
@@ -274,6 +313,49 @@ func findHelper(explicit string, checkOwner bool) (path, reason string, err erro
 	return real, "", nil
 }
 
+// openHelper finds the helper and, with bind, opens it and checks the opened
+// file: the program is then started from that descriptor, so that what was
+// checked is what runs.
+func openHelper(explicit string, bind bool) (path string, file *os.File, reason string, err error) {
+	path, reason, err = findHelper(explicit, bind)
+	if err != nil {
+		return "", nil, reason, err
+	}
+	if !bind {
+		return path, nil, "", nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return "", nil, ktrace.ReasonNoPermission, err
+		}
+		return "", nil, ktrace.ReasonHelperNotFound, err
+	}
+	if err := onlyRootCanRun(f); err != nil {
+		f.Close()
+		return "", nil, ktrace.ReasonHelperUntrusted, err
+	}
+	return path, f, "", nil
+}
+
+// onlyRootCanRun checks the opened helper itself, which may be another file
+// than the one the path pointed to a moment ago.
+func onlyRootCanRun(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if uid, ok := ownerOf(fi); !ok || uid != 0 || fi.Mode()&0o022 != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s must belong to root and must not be writable by others", f.Name())
+	}
+	if fi.Mode()&0o111 == 0 {
+		return fmt.Errorf("%s is not an executable file", f.Name())
+	}
+	return nil
+}
+
+// onlyRootCanReplace checks the file and every directory above it: as root we
+// only start a program that nobody else could have put in its place.
 func onlyRootCanReplace(path string) error {
 	fi, err := os.Lstat(path)
 	if err != nil {
@@ -287,17 +369,28 @@ func onlyRootCanReplace(path string) error {
 		if err != nil {
 			return err
 		}
-		// Group-writable is accepted: Debian ships /usr/local that way for a
-		// group that is equivalent to root. In a sticky directory such as /tmp
-		// nobody else can replace the file.
 		uid, ok := ownerOf(fi)
-		if !ok || uid != 0 || (fi.Mode()&0o002 != 0 && fi.Mode()&os.ModeSticky == 0) {
+		if !ok || !onlyRootCanChange(uid, fi.Mode()) {
 			return fmt.Errorf("%s is in %s, which users other than root can change", path, dir)
 		}
 		if dir == filepath.Dir(dir) {
 			return nil
 		}
 	}
+}
+
+// onlyRootCanChange reports whether a directory with this owner and mode can
+// only be changed by root: either nobody else may write it, or it is sticky,
+// so that only the owner of an entry may replace it. Members of a group that
+// may write can replace the entries of the directory, whatever that group is.
+func onlyRootCanChange(uid int, mode fs.FileMode) bool {
+	if uid != 0 {
+		return false
+	}
+	if mode&0o022 == 0 {
+		return true
+	}
+	return mode&fs.ModeSticky != 0
 }
 
 // oneLine keeps a message of the helper printable and short.

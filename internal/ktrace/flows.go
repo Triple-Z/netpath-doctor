@@ -33,12 +33,13 @@ type Attempt struct {
 // interface is gone.
 func Report(c Capture, attempts []Attempt, ifname func(int) string) *model.KernelTrace {
 	kt := &model.KernelTrace{
-		Status:     StatusOK,
-		ReasonCode: c.ReasonCode,
-		Err:        c.Err,
-		Features:   c.Features,
-		LostEvents: c.Lost,
-		WindowMs:   c.WindowMs,
+		Status:          StatusOK,
+		ReasonCode:      c.ReasonCode,
+		Err:             c.Err,
+		Features:        c.Features,
+		LostEvents:      c.Lost,
+		UnparsedPackets: c.Unparsed,
+		WindowMs:        c.WindowMs,
 	}
 	switch {
 	case len(c.Features) == 0:
@@ -82,7 +83,7 @@ func Report(c Capture, attempts []Attempt, ifname func(int) string) *model.Kerne
 	}
 	for i, f := range order {
 		f.ID = i + 1
-		kt.Flows = append(kt.Flows, f.finish(end))
+		kt.Flows = append(kt.Flows, f.finish(end, c.Lost > 0))
 	}
 	return kt
 }
@@ -102,6 +103,10 @@ type flow struct {
 	errno                      int
 	egress                     int // interface index of the first SYN
 	wireDst                    string
+	// wasEstablished is set by a close that started in a state only a
+	// connection with a completed handshake can be in: the event of the
+	// established state itself may be missing.
+	wasEstablished bool
 }
 
 func (f *flow) add(e *Event, ifname func(int) string) {
@@ -118,6 +123,7 @@ func (f *flow) add(e *Event, ifname func(int) string) {
 			f.established = e.TS
 		case StateClose:
 			f.closed, f.errno = e.TS, e.Errno
+			f.wasEstablished = f.wasEstablished || HandshakeDone(e.Old)
 		}
 	case KindTX:
 		switch {
@@ -141,10 +147,14 @@ func (f *flow) add(e *Event, ifname func(int) string) {
 			}
 		}
 	case KindRX:
-		if e.Flags&FlagRST != 0 {
+		// An answer was seen on a device, whether or not its name can still be
+		// resolved when the report is written.
+		f.ReplySeen, f.ReplyIfIndex = true, e.IfIndex
+		switch {
+		case e.Flags&FlagRST != 0:
 			f.Reset = ResetReceived
 			f.ReplyIface = ifname(e.IfIndex)
-		} else if e.Flags&FlagSYN != 0 && f.Reset != ResetReceived {
+		case e.Flags&FlagSYN != 0 && f.Reset != ResetReceived:
 			f.ReplyIface = ifname(e.IfIndex)
 		}
 	case KindDrop:
@@ -166,12 +176,12 @@ func (f *flow) add(e *Event, ifname func(int) string) {
 	}
 }
 
-func (f *flow) finish(end int64) model.KernelFlow {
+func (f *flow) finish(end int64, incomplete bool) model.KernelFlow {
 	if f.closed != 0 {
 		end = f.closed
 	}
 	f.DurationMs = float64(end-f.start) / 1e6
-	f.Outcome = f.outcome()
+	f.Outcome = f.outcome(incomplete)
 	if f.wireDst != "" && f.wireDst != f.RemoteAddr {
 		f.WireAddr = f.wireDst
 	}
@@ -190,6 +200,7 @@ const (
 	OutcomeAborted     = "aborted" // given up before the first retransmission
 	OutcomeFailed      = "failed"
 	OutcomeConnecting  = "connecting" // undecided when the trace ended
+	OutcomeUnknown     = "unknown"    // undecided, and events are missing
 )
 
 // Values of KernelFlow.Reset.
@@ -198,8 +209,8 @@ const (
 	ResetSent     = "sent"
 )
 
-func (f *flow) outcome() string {
-	if f.established != 0 {
+func (f *flow) outcome(incomplete bool) string {
+	if f.established != 0 || f.wasEstablished {
 		switch {
 		case f.closed == 0:
 			return OutcomeEstablished
@@ -209,6 +220,10 @@ func (f *flow) outcome() string {
 		return OutcomeClosed
 	}
 	if f.closed == 0 {
+		// The end of the connection may be among the missing events.
+		if incomplete {
+			return OutcomeUnknown
+		}
 		return OutcomeConnecting
 	}
 	switch f.errno {
@@ -250,10 +265,10 @@ func Established(f model.KernelFlow) bool {
 }
 
 // CanProveAbsence reports whether "we did not see X" may be used as evidence:
-// nothing was lost, the helper ran to its regular end and every feature the
-// claim depends on was attached all the time.
+// nothing was lost, every packet could be read, the helper ran to its regular
+// end and every feature the claim depends on was attached all the time.
 func CanProveAbsence(kt *model.KernelTrace, features ...string) bool {
-	if kt == nil || kt.LostEvents != 0 {
+	if kt == nil || kt.LostEvents != 0 || kt.UnparsedPackets != 0 {
 		return false
 	}
 	switch kt.Status {

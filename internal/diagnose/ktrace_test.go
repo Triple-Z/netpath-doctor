@@ -83,7 +83,15 @@ func TestKtraceRules(t *testing.T) {
 		{"no reply, helper died", partial(ktrace.ReasonHelperExited, ktrace.Features...), ""},
 		{"no reply, helper hung", partial(ktrace.ReasonTimeout, ktrace.Features...), ""},
 		{"no reply, drops not observed", partial(ktrace.ReasonKernelUnsupported, "tcp_state", "device_path"), ""},
-		{"no reply, but a SYN-ACK was seen", func(_ *model.Report, f *model.KernelFlow) { f.ReplyIface = "eth0" }, ""},
+		{"no reply, but a SYN-ACK was seen", func(_ *model.Report, f *model.KernelFlow) {
+			f.ReplyIface, f.ReplySeen, f.ReplyIfIndex = "eth0", true, 2
+		}, ""},
+		{"no reply, but a SYN-ACK was seen on a device that is gone", func(_ *model.Report, f *model.KernelFlow) {
+			f.ReplySeen, f.ReplyIfIndex = true, 7
+		}, ""},
+		{"no reply, packets that could not be read", func(r *model.Report, _ *model.KernelFlow) {
+			r.KernelTrace.UnparsedPackets = 3
+		}, ""},
 		{"no reply, dropped for a reason that proves nothing", func(_ *model.Report, f *model.KernelFlow) {
 			f.Drops = []model.KernelDrop{{Reason: "TCP_OLD_ACK", Direction: ktrace.DirIngress, Count: 1}}
 		}, ""},
@@ -212,6 +220,15 @@ func TestProcessRulesCountTheWatchWindow(t *testing.T) {
 
 	// The loser of an IPv4/IPv6 race is not a failure.
 	if got := codes(processRules(watched(conn("[2001:db8::1]:443", ktrace.OutcomeAborted)))); len(got) != 0 {
+		t.Errorf("unexpected %v", got)
+	}
+
+	// A connection that closed from a state only an established one can be in
+	// is not a failure either, however its own event was lost.
+	if got := codes(processRules(watched(conn("203.0.113.9:443", ktrace.OutcomeClosed)))); len(got) != 0 {
+		t.Errorf("unexpected %v", got)
+	}
+	if got := codes(processRules(watched(conn("203.0.113.9:443", ktrace.OutcomeUnknown)))); len(got) != 0 {
 		t.Errorf("unexpected %v", got)
 	}
 

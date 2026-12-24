@@ -213,6 +213,7 @@ const (
 	MsgKtraceOff          MsgID = "ktrace.off"
 	MsgKtracePartial      MsgID = "ktrace.partial"
 	MsgKtraceLost         MsgID = "ktrace.lost"
+	MsgKtraceUnparsed     MsgID = "ktrace.unparsed"
 	MsgKtraceWatch        MsgID = "ktrace.watch"
 	MsgKtraceNoFlows      MsgID = "ktrace.no-flows"
 	MsgKtraceNoFlowsMaybe MsgID = "ktrace.no-flows.incomplete"
@@ -226,6 +227,7 @@ const (
 	MsgKtraceDrop         MsgID = "ktrace.flow.drop"
 	MsgKtraceOtherNetNS   MsgID = "ktrace.flow.other-netns"
 	MsgKtraceNoIface      MsgID = "ktrace.no-iface"
+	MsgKtraceIfaceIndex   MsgID = "ktrace.iface-index"
 	MsgKtraceTUNEvidence  MsgID = "ktrace.tun-evidence"
 
 	MsgDropHintFirewall MsgID = "ktrace.drop.firewall"

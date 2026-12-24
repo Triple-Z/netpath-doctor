@@ -76,3 +76,19 @@ func TestKtraceSectionUnavailable(t *testing.T) {
 		}
 	}
 }
+
+// An answer on a device that is gone is still an answer, and packets that
+// could not be read take the "not seen" conclusions away.
+func TestKtraceSectionReplyWithoutName(t *testing.T) {
+	f := model.KernelFlow{Scope: "probe", Mode: "direct", LocalAddr: "192.168.1.10:5000", RemoteAddr: "203.0.113.9:22",
+		Outcome: ktrace.OutcomeTimeout, SynSent: 2, ReplySeen: true, ReplyIfIndex: 7, SameNetNS: true}
+	kt := &model.KernelTrace{Status: ktrace.StatusOK, Features: ktrace.Features, Flows: []model.KernelFlow{f}}
+	got := section(kt, "target", i18n.LangEN)
+	if !strings.Contains(got, "reply via interface #7") {
+		t.Errorf("got %q", got)
+	}
+	kt.UnparsedPackets = 3
+	if got := section(kt, "target", i18n.LangEN); !strings.Contains(got, "3 TCP packets could not be read") {
+		t.Errorf("got %q", got)
+	}
+}

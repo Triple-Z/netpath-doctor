@@ -112,6 +112,8 @@ type Message struct {
 	Event      *Event   `json:"event,omitempty"`
 	// Lost counts the events that did not fit into the ring buffer.
 	Lost int64 `json:"lost,omitempty"`
+	// Unparsed counts the TCP packets the programs could not read.
+	Unparsed int64 `json:"unparsed,omitempty"`
 	// Now is the kernel clock at the end of the trace, in nanoseconds.
 	Now int64 `json:"now,omitempty"`
 }
@@ -134,12 +136,32 @@ const (
 const (
 	StateEstablished = 1
 	StateSynSent     = 2
+	StateSynRecv     = 3
+	StateFinWait1    = 4
+	StateFinWait2    = 5
+	StateTimeWait    = 6
 	StateClose       = 7
+	StateCloseWait   = 8
+	StateLastAck     = 9
+	StateListen      = 10
+	StateClosing     = 11
 
 	FlagSYN = 0x02
 	FlagRST = 0x04
 	FlagACK = 0x10
 )
+
+// HandshakeDone reports whether a state a socket was in proves that its
+// handshake had completed. It is used when the event of the established state
+// itself is missing.
+func HandshakeDone(state int) bool {
+	switch state {
+	case StateEstablished, StateFinWait1, StateFinWait2, StateTimeWait,
+		StateCloseWait, StateLastAck, StateClosing:
+		return true
+	}
+	return false
+}
 
 // Event is one kernel observation. It carries no kernel address, no packet
 // content and no command line.
@@ -179,6 +201,9 @@ type Capture struct {
 	Features []string
 	Events   []Event
 	Lost     int64
+	// Unparsed counts the TCP packets the programs could not read: an answer
+	// or a drop may be missing from the events because of them.
+	Unparsed int64
 	End      int64 // kernel clock at the end, 0 without a summary
 	WindowMs float64
 	// ReasonCode and Err are empty after a clean run with every feature.

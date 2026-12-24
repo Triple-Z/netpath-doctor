@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -152,6 +153,59 @@ func TestUntrustedHelper(t *testing.T) {
 	}
 	if real, _, err := findHelper("/bin/sh", true); err != nil {
 		t.Errorf("a system binary is trusted: %q %v", real, err)
+	}
+}
+
+// A directory that a group may write lets every member replace its entries,
+// whatever the group is; only a sticky directory keeps them in place.
+func TestOnlyRootCanChange(t *testing.T) {
+	for _, tc := range []struct {
+		uid  int
+		mode fs.FileMode
+		want bool
+	}{
+		{0, 0o755, true},
+		{0, 0o700, true},
+		{0, 0o775, false},  // group writable
+		{0, 0o757, false},
+		{0, fs.ModeSticky | 0o777, true}, // sticky: only the owner of an entry may replace it
+		{0, fs.ModeSticky | 0o775, true},
+		{1000, 0o755, false},
+	} {
+		if got := onlyRootCanChange(tc.uid, tc.mode); got != tc.want {
+			t.Errorf("uid %d mode %v: %v", tc.uid, tc.mode, got)
+		}
+	}
+}
+
+// What is checked is what runs: the opened file is checked as well, and it may
+// be another one than the path pointed to.
+func TestOpenHelperChecksTheOpenedFile(t *testing.T) {
+	p := fakeHelper(t, "")
+	if os.Geteuid() == 0 {
+		if err := os.Chown(p, 65534, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, f, reason, _ := openHelper(p, true); reason != ktrace.ReasonHelperUntrusted || f != nil {
+		t.Errorf("reason = %q, file = %v", reason, f)
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path, f, reason, err := openHelper(p, false); err != nil || f != nil || reason != "" || path != real {
+		t.Errorf("without binding: %q %v %q %v", path, f, reason, err)
+	}
+}
+
+// The packets the programs could not read are part of the capture, and they
+// take the "not seen" conclusions away.
+func TestTraceCountsUnparsedPackets(t *testing.T) {
+	c := run1(t, TraceOptions{Helper: fakeHelper(t, ready+"\n"+waitEOF+"\n"+
+		`echo '{"type":"summary","lost":0,"unparsed":4,"now":99}'`)}, nil)
+	if c.Unparsed != 4 || c.Lost != 0 || ktrace.CanProveAbsence(ktrace.Report(c, nil, nil), ktrace.FeatureTCPState) {
+		t.Errorf("%+v", c)
 	}
 }
 

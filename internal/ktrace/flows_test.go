@@ -57,9 +57,49 @@ func TestReportHandshake(t *testing.T) {
 		packet(KindRX, 1, FlagSYN|FlagACK, 2), est, state(1, 4, StateClose, 0, 0, 1010)))
 	want := model.KernelFlow{ID: 1, Scope: ModeProbe, Mode: "direct", PID: 42, Command: "app",
 		RequestedAddr: server, LocalAddr: client, RemoteAddr: server, Outcome: OutcomeClosed,
-		DurationMs: 10, SynSent: 1, EgressIface: "eth0", ReplyIface: "eth0", SameNetNS: true}
+		DurationMs: 10, SynSent: 1, EgressIface: "eth0", ReplyIface: "eth0", ReplySeen: true, ReplyIfIndex: 2,
+		SameNetNS: true}
 	if !reflect.DeepEqual(f, want) {
 		t.Errorf("got  %+v\nwant %+v", f, want)
+	}
+}
+
+// The event of the established state can be lost. A close that started in a
+// state only a connection with a completed handshake can be in proves it, so
+// the connection is not counted as one that never came up.
+func TestReportEstablishedWithoutItsEvent(t *testing.T) {
+	for _, old := range []int{StateEstablished, StateFinWait1, StateFinWait2, StateCloseWait, StateLastAck, StateClosing} {
+		f := one(t, capture(open(1, 7, server), state(1, old, StateClose, 0, 3, 1010)))
+		if f.Outcome != OutcomeClosed || Failed(f) || !Established(f) {
+			t.Errorf("from %d: %+v", old, f)
+		}
+	}
+	// From SYN_SENT the handshake never completed, whatever was retransmitted.
+	f := one(t, capture(open(1, 7, server), state(1, StateSynSent, StateClose, 0, 3, 1010)))
+	if f.Outcome != OutcomeTimeout || !Failed(f) {
+		t.Errorf("from SYN_SENT: %+v", f)
+	}
+}
+
+// With events missing, a connection whose end was not seen is undecided.
+func TestReportUnknownWhenIncomplete(t *testing.T) {
+	c := capture(open(1, 7, server))
+	if f := one(t, c); f.Outcome != OutcomeConnecting {
+		t.Errorf("complete trace: %+v", f)
+	}
+	c.Lost = 1
+	if f := one(t, c); f.Outcome != OutcomeUnknown || Failed(f) || Established(f) {
+		t.Errorf("incomplete trace: %+v", f)
+	}
+}
+
+// An answer whose device is gone was still seen.
+func TestReportReplyWithoutName(t *testing.T) {
+	kt := Report(capture(open(1, 7, server), packet(KindTX, 1, FlagSYN, 2), packet(KindRX, 1, FlagSYN|FlagACK, 9)),
+		[]Attempt{{Cookie: 7, Mode: "direct", Requested: server}}, func(int) string { return "" })
+	f := kt.Flows[0]
+	if !f.ReplySeen || f.ReplyIface != "" || f.ReplyIfIndex != 9 {
+		t.Errorf("%+v", f)
 	}
 }
 
@@ -163,6 +203,7 @@ func TestReportStatus(t *testing.T) {
 	}{
 		{"clean", Capture{Features: Features}, StatusOK, true, true},
 		{"lost events", Capture{Features: Features, Lost: 1}, StatusOK, false, false},
+		{"unreadable packets", Capture{Features: Features, Unparsed: 2}, StatusOK, false, false},
 		{"missing hook", Capture{Features: Features[:4], ReasonCode: ReasonKernelUnsupported}, StatusPartial, true, false},
 		{"helper died", Capture{Features: Features, ReasonCode: ReasonHelperExited}, StatusPartial, false, false},
 		{"helper hung", Capture{Features: Features, ReasonCode: ReasonTimeout}, StatusPartial, false, false},

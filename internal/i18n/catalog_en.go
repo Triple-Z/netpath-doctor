@@ -416,6 +416,7 @@ var enCatalog = map[MsgID]string{
 	MsgKtraceOff:          "not available: {reason}",
 	MsgKtracePartial:      "incomplete: {reason}",
 	MsgKtraceLost:         "{n} events were lost: conclusions of the kind \"not seen\" are switched off",
+	MsgKtraceUnparsed:     "{n} TCP packets could not be read: conclusions of the kind \"not seen\" are switched off",
 	MsgKtraceWatch:        "{n} new TCP connections within {ms}ms",
 	MsgKtraceNoFlows:      "no TCP connection was opened while the kernel was observed",
 	MsgKtraceNoFlowsMaybe: "no TCP connection was recorded, but the observation is incomplete",
@@ -429,6 +430,7 @@ var enCatalog = map[MsgID]string{
 	MsgKtraceDrop:         "dropped here ×{n}: {reason}",
 	MsgKtraceOtherNetNS:   "other network namespace",
 	MsgKtraceNoIface:      "(no interface)",
+	MsgKtraceIfaceIndex:   "interface #{n}",
 	MsgKtraceTUNEvidence:  "; the kernel confirms it: both the SYN and the SYN-ACK went through {iface}",
 
 	"ktrace.outcome.established": "open",
@@ -440,6 +442,7 @@ var enCatalog = map[MsgID]string{
 	"ktrace.outcome.aborted":     "given up early",
 	"ktrace.outcome.failed":      "failed",
 	"ktrace.outcome.connecting":  "still connecting",
+	"ktrace.outcome.unknown":     "unknown",
 
 	"ktrace.reason.not_linux":          "eBPF only exists on Linux",
 	"ktrace.reason.helper_not_found":   "the netpath-doctor-ebpf helper was not found",
@@ -457,7 +460,7 @@ var enCatalog = map[MsgID]string{
 
 	"ktrace.hint.not_linux":          "leave out --ebpf on this platform; the other results are complete",
 	"ktrace.hint.helper_not_found":   "install netpath-doctor-ebpf from the same release next to netpath-doctor, or pass --ebpf-helper",
-	"ktrace.hint.helper_untrusted":   "as root, only a helper is started that belongs to root and that nobody else can write, for example in /usr/local/bin",
+	"ktrace.hint.helper_untrusted":   "as root, only a helper is started that belongs to root, that nobody else can write and that lies in directories only root can change, for example in /opt/netpath-doctor",
 	"ktrace.hint.version_mismatch":   "install both programs from the same release",
 	"ktrace.hint.no_permission":      "grant the helper what it needs: sudo setcap cap_bpf,cap_perfmon+ep <path of netpath-doctor-ebpf> (undo: sudo setcap -r <path>); it only follows processes of your own user unless run as root",
 	"ktrace.hint.no_btf":             "a kernel built with CONFIG_DEBUG_INFO_BTF is required",
@@ -482,9 +485,9 @@ var enCatalog = map[MsgID]string{
 	"finding.KTRACE_LOCAL_DROP.detail":         "{mode} probe to {remote}: the kernel dropped {n} outgoing packet(s) on this machine, reason {reason}, interface {iface}",
 	"finding.KTRACE_LOCAL_DROP.detail.ingress": "{mode} probe to {remote}: the reply arrived on {iface}, but the kernel dropped {n} packet(s) on this machine, reason {reason}",
 
-	"finding.KTRACE_SYN_NO_REPLY.title":  "the SYN left this machine and nothing came back",
-	"finding.KTRACE_SYN_NO_REPLY.detail": "{mode} probe to {remote}: {syn} SYN(s) were handed to {egress}, no reply arrived and nothing was dropped here, so the problem is behind that interface",
-	"finding.KTRACE_SYN_NO_REPLY.action": "local firewall rules are not the cause; look at what {egress} leads to: the program behind a TUN, the gateway, or the remote firewall",
+	"finding.KTRACE_SYN_NO_REPLY.title":  "the SYN was handed to a network interface and no answer came back",
+	"finding.KTRACE_SYN_NO_REPLY.detail": "{mode} probe to {remote}: {syn} SYN(s) were handed to {egress}; the hooks recorded neither an answer nor a drop on this machine, so the problem is behind that interface or in a path these hooks do not cover",
+	"finding.KTRACE_SYN_NO_REPLY.action": "no rule that drops packets in the observed hooks is the cause; look at what {egress} leads to: the program behind a TUN, the gateway, or the remote firewall",
 
 	"finding.KTRACE_RST_RECEIVED.title":  "the connection was refused with a RST",
 	"finding.KTRACE_RST_RECEIVED.detail": "{mode} probe to {remote}: the RST came in on {reply}",
