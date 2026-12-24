@@ -79,23 +79,24 @@ type KtraceTuple struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	KtraceMapNpdConns    = "npd_conns"
-	KtraceMapNpdEvents   = "npd_events"
-	KtraceMapNpdLost     = "npd_lost"
-	KtraceMapNpdPids     = "npd_pids"
-	KtraceMapNpdTuples   = "npd_tuples"
-	KtraceMapNpdUnparsed = "npd_unparsed"
-	KtraceProgNpdDrop    = "npd_drop"
-	KtraceProgNpdReceive = "npd_receive"
-	KtraceProgNpdState   = "npd_state"
-	KtraceProgNpdXmit    = "npd_xmit"
-	KtraceVarAnyUid      = "any_uid"
-	KtraceVarLastId      = "last_id"
-	KtraceVarOnlyUid     = "only_uid"
-	KtraceVarOwnNetns    = "own_netns"
-	KtraceVarReasonMask  = "reason_mask"
-	KtraceVarUnusedEvent = "unused_event"
-	KtraceVarWakeBytes   = "wake_bytes"
+	KtraceMapNpdAmbiguous = "npd_ambiguous"
+	KtraceMapNpdConns     = "npd_conns"
+	KtraceMapNpdEvents    = "npd_events"
+	KtraceMapNpdLost      = "npd_lost"
+	KtraceMapNpdPids      = "npd_pids"
+	KtraceMapNpdTuples    = "npd_tuples"
+	KtraceMapNpdUnparsed  = "npd_unparsed"
+	KtraceProgNpdDrop     = "npd_drop"
+	KtraceProgNpdReceive  = "npd_receive"
+	KtraceProgNpdState    = "npd_state"
+	KtraceProgNpdXmit     = "npd_xmit"
+	KtraceVarAnyUid       = "any_uid"
+	KtraceVarLastId       = "last_id"
+	KtraceVarOnlyUid      = "only_uid"
+	KtraceVarOwnNetns     = "own_netns"
+	KtraceVarReasonMask   = "reason_mask"
+	KtraceVarUnusedEvent  = "unused_event"
+	KtraceVarWakeBytes    = "wake_bytes"
 )
 
 // LoadKtrace returns the embedded CollectionSpec for Ktrace.
@@ -150,12 +151,13 @@ type KtraceProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type KtraceMapSpecs struct {
-	NpdConns    *ebpf.MapSpec `ebpf:"npd_conns"`
-	NpdEvents   *ebpf.MapSpec `ebpf:"npd_events"`
-	NpdLost     *ebpf.MapSpec `ebpf:"npd_lost"`
-	NpdPids     *ebpf.MapSpec `ebpf:"npd_pids"`
-	NpdTuples   *ebpf.MapSpec `ebpf:"npd_tuples"`
-	NpdUnparsed *ebpf.MapSpec `ebpf:"npd_unparsed"`
+	NpdAmbiguous *ebpf.MapSpec `ebpf:"npd_ambiguous"`
+	NpdConns     *ebpf.MapSpec `ebpf:"npd_conns"`
+	NpdEvents    *ebpf.MapSpec `ebpf:"npd_events"`
+	NpdLost      *ebpf.MapSpec `ebpf:"npd_lost"`
+	NpdPids      *ebpf.MapSpec `ebpf:"npd_pids"`
+	NpdTuples    *ebpf.MapSpec `ebpf:"npd_tuples"`
+	NpdUnparsed  *ebpf.MapSpec `ebpf:"npd_unparsed"`
 }
 
 // KtraceVariableSpecs contains global variables before they are loaded into the kernel.
@@ -191,16 +193,18 @@ func (o *KtraceObjects) Close() error {
 //
 // It can be passed to LoadKtraceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type KtraceMaps struct {
-	NpdConns    *ebpf.Map `ebpf:"npd_conns"`
-	NpdEvents   *ebpf.Map `ebpf:"npd_events"`
-	NpdLost     *ebpf.Map `ebpf:"npd_lost"`
-	NpdPids     *ebpf.Map `ebpf:"npd_pids"`
-	NpdTuples   *ebpf.Map `ebpf:"npd_tuples"`
-	NpdUnparsed *ebpf.Map `ebpf:"npd_unparsed"`
+	NpdAmbiguous *ebpf.Map `ebpf:"npd_ambiguous"`
+	NpdConns     *ebpf.Map `ebpf:"npd_conns"`
+	NpdEvents    *ebpf.Map `ebpf:"npd_events"`
+	NpdLost      *ebpf.Map `ebpf:"npd_lost"`
+	NpdPids      *ebpf.Map `ebpf:"npd_pids"`
+	NpdTuples    *ebpf.Map `ebpf:"npd_tuples"`
+	NpdUnparsed  *ebpf.Map `ebpf:"npd_unparsed"`
 }
 
 func (m *KtraceMaps) Close() error {
 	return _KtraceClose(
+		m.NpdAmbiguous,
 		m.NpdConns,
 		m.NpdEvents,
 		m.NpdLost,

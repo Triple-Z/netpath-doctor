@@ -17,11 +17,13 @@
 char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
 // The programs check that a socket is still a connection, which needs the
-// state and the back pointer to its file, and that a read which was overtaken
-// hands out nothing. The stub harness reads these to know which fields and
-// functions it may use.
+// state and the back pointer to its file, that a read which was overtaken
+// hands out nothing, and that an address which was claimed twice stays that
+// way. The stub harness reads these to know which fields and functions it may
+// use.
 #define NPD_SOCKET_LIFECYCLE 1
 #define NPD_REVALIDATE 1
+#define NPD_AMBIGUOUS_STATE 1
 
 // Only the kernel fields that are read, relocated through CO-RE.
 #define CORE __attribute__((preserve_access_index))
@@ -129,7 +131,11 @@ struct conn {
 };
 
 // An entry of the address index. id 0 means that two connections claim these
-// addresses: nothing is attributed to either of them.
+// addresses: nothing is attributed to either of them. INDEX_DELETING is the
+// claim of a CPU that is about to remove the entry; it never names a
+// connection.
+#define INDEX_DELETING (~0ULL)
+
 struct index {
 	__u64 id;
 	__u64 sk;
@@ -181,6 +187,17 @@ struct {
 	__type(key, struct tuple);
 	__type(value, struct index);
 } npd_tuples SEC(".maps");
+
+// Addresses that two connections claimed. An entry is only ever written here,
+// never removed and never read by a packet: whether an address is claimed
+// twice must not depend on an entry of the index above staying in place, since
+// an update replaces an element and a delete looks the current one up by key.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct tuple);
+	__type(value, __u64);
+} npd_ambiguous SEC(".maps");
 
 volatile const __u32 own_netns;		// network namespace of the helper
 volatile const __u32 only_uid;		// ignored when any_uid is set
@@ -359,17 +376,32 @@ static __always_inline bool attributable(struct sock *sk)
 	return true;
 }
 
+// drop_entry removes the entry of an address from the index when the entry
+// that was read is still the current one. A read must not remove what another
+// CPU wrote in the meantime: an update replaces the element of a map, and a
+// delete looks the current element up by key, so comparing and then deleting
+// by key can remove the marker of an ambiguity or the entry of a new owner.
+// Every change of an entry is therefore made on the element itself, and a
+// removal claims the element first: from then on nothing else can change it,
+// so the delete that follows removes this element and no other.
+static __always_inline void drop_entry(const struct tuple *t, __u64 id)
+{
+	struct index *cur = bpf_map_lookup_elem(&npd_tuples, t);
+
+	if (!cur || cur->id != id || id == INDEX_DELETING)
+		return;	// it is not the entry of this connection, or it is claimed already
+	if (__sync_val_compare_and_swap(&cur->id, id, INDEX_DELETING) != id)
+		return;	// somebody else claimed it, or it is already gone
+	bpf_map_delete_elem(&npd_tuples, t);
+}
+
 // forget_tuple removes the index entry of a tuple, unless another connection
 // has taken it over in the meantime.
 static __always_inline void forget_tuple(const struct tuple *t, __u64 id)
 {
-	struct index *cur;
-
 	if (!t->family)
 		return;
-	cur = bpf_map_lookup_elem(&npd_tuples, t);
-	if (cur && cur->id == id)
-		bpf_map_delete_elem(&npd_tuples, t);
+	drop_entry(t, id);
 }
 
 // The kernel skips a program that interrupts itself on the same CPU, so the end
@@ -664,21 +696,15 @@ static __always_inline struct index *lookup_reply(const struct tuple *t, struct 
 // entry is dropped and nothing is attributed to it.
 static __always_inline struct conn *index_conn(const struct tuple *key, const struct index *ix)
 {
-	__u64 sk = ix->sk;
+	__u64 id = ix->id, sk = ix->sk;
 	struct conn *c;
-	struct index *cur;
 
-	if (!ix->id)
-		return 0;	// two connections claim these addresses
+	if (!id || id == INDEX_DELETING)
+		return 0;	// two connections claim these addresses, or it is on its way out
 	c = bpf_map_lookup_elem(&npd_conns, &sk);
-	if (c && c->id == ix->id && same_socket((struct sock *)sk, c) && attributable((struct sock *)sk))
+	if (c && c->id == id && same_socket((struct sock *)sk, c) && attributable((struct sock *)sk))
 		return c;
-	// The entry that was read can be an old one by now, because an update
-	// replaces it: what another CPU wrote in the meantime, the marker of an
-	// ambiguity or the entry of a new owner, must survive this read.
-	cur = bpf_map_lookup_elem(&npd_tuples, key);
-	if (cur && cur->id == ix->id && cur->sk == ix->sk)
-		bpf_map_delete_elem(&npd_tuples, key);
+	drop_entry(key, id);
 	return 0;
 }
 
@@ -711,42 +737,63 @@ static __always_inline void emit_packet(__u32 kind, __u64 conn, const struct tup
 	submit(e);
 }
 
-// index_tuple makes a tuple of an open connection recognisable. Two
-// connections can claim the same addresses on different devices, in different
-// routing domains or in different namespaces; from then on the entry says so
-// and no packet is attributed to either of them.
+// mark_ambiguous records that two connections claim these addresses. The
+// record is written and never removed, and the entry of the index is marked on
+// the element itself, so neither a removal nor a replacement of that entry can
+// undo it. The notifications follow.
 static __always_inline void mark_ambiguous(const struct tuple *t, __u64 other, __u64 mine)
 {
-	struct index none = { .id = 0, .sk = 0 };
+	struct index *cur;
+	__u64 first = other;
 
-	// The marker goes in first: from here on nobody who looks the addresses
-	// up finds an owner. The notifications follow.
-	bpf_map_update_elem(&npd_tuples, t, &none, BPF_ANY);
+	if (bpf_map_update_elem(&npd_ambiguous, t, &first, BPF_ANY))
+		count_lost();	// the record is full; the entry below still says so
+	cur = bpf_map_lookup_elem(&npd_tuples, t);
+	if (cur && cur->id && cur->id != INDEX_DELETING)
+		__sync_val_compare_and_swap(&cur->id, cur->id, 0);
 	if (other && other != mine)
 		emit_ambiguous(other);
 	emit_ambiguous(mine);
 }
 
+// index_tuple makes a tuple of an open connection recognisable. Two
+// connections can claim the same addresses on different devices, in different
+// routing domains or in different namespaces; from then on no packet is
+// attributed to either of them.
 static __always_inline void index_tuple(struct conn *c, struct sock *sk, const struct tuple *t)
 {
-	struct index *cur = bpf_map_lookup_elem(&npd_tuples, t);
+	struct index *cur;
 	struct index v = { .id = c->id, .sk = (__u64)sk };
 
+	// Addresses that were claimed twice stay that way, whatever happened to
+	// the entry of the index.
+	if (bpf_map_lookup_elem(&npd_ambiguous, t)) {
+		mark_ambiguous(t, 0, c->id);
+		return;
+	}
+	cur = bpf_map_lookup_elem(&npd_tuples, t);
 	if (cur) {
 		if (cur->id == c->id)
 			return;
-		mark_ambiguous(t, cur->id, c->id);
+		// Another connection claims these addresses, or its entry is on its
+		// way out. Either way this connection does not get them alone.
+		mark_ambiguous(t, cur->id == INDEX_DELETING ? 0 : cur->id, c->id);
 		return;
 	}
-	if (bpf_map_update_elem(&npd_tuples, t, &v, BPF_NOEXIST) == 0)
+	if (bpf_map_update_elem(&npd_tuples, t, &v, BPF_NOEXIST) == 0) {
+		// Another CPU may have recorded these addresses while this one was
+		// registering: then nobody has them.
+		if (bpf_map_lookup_elem(&npd_ambiguous, t))
+			mark_ambiguous(t, 0, c->id);
 		return;
+	}
 	// Another CPU registered these addresses between the lookup and the
 	// insert, or the entry was removed in between. Either way two connections
 	// had them, so the state stays ambiguous and nothing is attributed.
 	cur = bpf_map_lookup_elem(&npd_tuples, t);
 	if (!cur)
 		count_lost();	// the table is full: the entry is not there at all
-	mark_ambiguous(t, cur ? cur->id : 0, c->id);
+	mark_ambiguous(t, cur && cur->id != INDEX_DELETING ? cur->id : 0, c->id);
 }
 
 // remember_tuple makes the replies to a SYN recognisable, before and after a
