@@ -117,13 +117,16 @@ observation was complete.
 - When two connections claim the same addresses (on different devices, in
   different routing domains or namespaces), the index says so and keeps saying
   so; a third one does not get it back. Losing the registration to another CPU,
-  or a full index, is treated the same way. The marker is written before the
-  owners are notified, and an answer or a drop reads the entry again right
-  before it is reported, so nothing can be attributed between the two, or by a
-  read that still holds the old entry; such a read cannot drop what was written
-  in the meantime either. Those connections carry `ambiguous` in the report,
-  and nothing recorded for them is used as evidence: not "not seen", and not a
-  reply, a reset or a drop either.
+  or a full index, is treated the same way. That state does not depend on one
+  entry staying in place: the addresses are recorded in a table that is only
+  ever written, and every change of an index entry is made on the element
+  itself. A read that compared an entry cannot remove what another CPU wrote
+  afterwards, because a removal claims the element first and only the CPU that
+  claimed it removes it. The marker is written before the owners are notified,
+  and an answer or a drop reads the entry again right before it is reported.
+  Those connections carry `ambiguous` in the report, and nothing recorded for
+  them is used as evidence: not "not seen", and not a reply, a reset or a drop
+  either.
 - `--redact` covers all new fields.
 
 ## Overhead
@@ -229,7 +232,9 @@ Whenever something is missing, the normal diagnosis runs unchanged and
   are counted in `unparsed_packets` and switch the "not seen" conclusions off.
 - Addresses that two connections claim, or that could not be registered, are
   not attributed to either of them; those connections carry `ambiguous`, and
-  what was recorded for them is not reported as evidence.
+  what was recorded for them is not reported as evidence. A connection that
+  registers while the entry of the same addresses is being removed is marked
+  the same way, although it may be the only one that is left.
 - A packet is not attributed to a connection that is over, even when its end
   was not seen and its entry is still there: a socket in state `CLOSE` or
   already released by its file attributes nothing.
