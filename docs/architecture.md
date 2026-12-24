@@ -121,7 +121,7 @@ internal/
   diagnose/rules.go         pure rule engine (Report → Findings + Verdict)
   render/                   terminal topology + JSON
 ebpf/                       a Go module of its own: the optional helper netpath-doctor-ebpf (§7)
-  bpf/                      eBPF programs and the committed object, MIT OR GPL-2.0-only
+  bpf/                      eBPF programs, the committed object and a harness that runs them against a fake kernel (stub/), MIT OR GPL-2.0-only
   cmd/netpath-doctor-ebpf/  argument checks and the event stream
   internal/tracer/          load, attach, decode, classify failures
   integration/  bench/  testkernel/
@@ -497,7 +497,13 @@ Details that are easy to get wrong:
 - Two connections with the same addresses (different devices, routing domains
   or namespaces) stop being attributed. The index keeps the state "two
   connections claim this", a third one does not get the tuple back, and both
-  flows are marked `ambiguous`, which switches their "not seen" conclusions off.
+  flows are marked `ambiguous`. The marker is written before the owners are
+  notified, and the receiving and dropping hooks read the entry again right
+  before they report, so an entry that turned ambiguous meanwhile attributes
+  nothing; a read that holds an entry which no longer holds drops it only if it
+  is still the one that was read, so it cannot undo the marker. A flow that is
+  ambiguous yields no conclusion at all: neither "not seen" nor a positive one
+  from what was recorded for it.
 - Every entry is bound to the identity of the socket, its namespace, its owner
   and both of its addresses, and is checked in the state, sending and dropping
   hooks alike; an entry whose socket memory serves another connection is
@@ -507,6 +513,13 @@ Details that are easy to get wrong:
   gone, or whose socket is another one, is dropped and attributes nothing. A
   registration that loses to another CPU, or a full index, makes the addresses
   ambiguous like a second owner.
+- Identity alone does not prove that a connection is still there: a socket that
+  was closed keeps its cookie, its addresses and its owner, and its object can
+  outlive the connection, because the kernel detaches it from its tables before
+  it updates the state and releases it only later. Attributing a packet
+  therefore also requires the socket not to be in state `CLOSE` and still to be
+  attached to its file; a read that succeeds only proves that the memory is
+  readable. The state hook is exempt, since it is what reports the end.
 - Reads never leave the linear part of a packet (`len - data_len`); a header
   that is not there is counted as unreadable.
 - Packets that cannot be read (a fragment that is not the first one, more than
@@ -747,7 +760,7 @@ report.
 | Bilingual | catalogue completeness (identical key sets for `en` / `zh`), language resolution precedence, unknown values falling back to English |
 | Collectors | live smoke tests: every method must return within its timeout; `ProcessSockets` must never return another process's sockets |
 | Linux signals | a fake procfs tree for the `fdinfo` scan, plus a live verification that needs no CI workflow change: on GitHub Actions (or with `NETPATH_DOCTOR_LIVE=1`) an unprivileged driver runs a privileged helper through passwordless sudo, which must attribute a TUN held by a known child process with `high` / `proc-fdinfo`; the driver itself then scans a root-owned TUN and must degrade to the heuristic. A real `--redact` report (text and JSON) must not contain the runner's host name, user name or addresses |
-| Kernel trace | protocol, rules, degradation (a fake helper for every reason) and redaction run on any platform; the object is recompiled and compared, its program types and helper functions are checked; the real programs run in network namespaces on hosted runners and in virtual machines with 6.1 and stable kernels, on amd64 and arm64 (`ebpf/integration`) |
+| Kernel trace | protocol, rules, degradation (a fake helper for every reason) and redaction run on any platform; the object is recompiled and compared, its program types and helper functions are checked; the programs themselves are compiled against a fake kernel and driven through the timings that decide attribution — a closed but readable socket, unreadable socket memory, a reader during the publication of an ambiguity (`ebpf/bpf/stub`, run by `go test ./bpf/`); the real programs run in network namespaces on hosted runners and in virtual machines with 6.1 and stable kernels, on amd64 and arm64 (`ebpf/integration`) |
 | Cross-platform | `go build ./...` clean for `GOOS=linux GOARCH=amd64|arm64`, `GOOS=darwin GOARCH=arm64|amd64` and `GOOS=windows`; `go test -race ./...` green |
 
 ---

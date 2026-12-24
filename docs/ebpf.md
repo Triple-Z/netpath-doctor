@@ -102,6 +102,13 @@ observation was complete.
   entries of the address index name their socket as well and are checked before
   an answer or a drop is attributed; an entry that does not hold is dropped and
   attributes nothing.
+- Attributing a packet also needs the socket to be a connection right now. A
+  socket that is in state `CLOSE`, or that its file has already released, is
+  not attributed to, although every one of its fields can still be read: a read
+  that succeeds proves that the memory is readable, not that the connection is
+  there. The kernel detaches a socket from its tables before it updates the
+  state, so both are asked for. The state hook still reports the end of a
+  connection; it is the only place that does.
 - TCP packets that cannot be read (a fragment that is not the first one, more
   than four IPv6 extension headers, a header outside the linear part) are
   counted in `unparsed_packets`; like lost events they switch the "not seen"
@@ -110,8 +117,13 @@ observation was complete.
 - When two connections claim the same addresses (on different devices, in
   different routing domains or namespaces), the index says so and keeps saying
   so; a third one does not get it back. Losing the registration to another CPU,
-  or a full index, is treated the same way. Those connections carry `ambiguous`
-  in the report, and their "not seen" conclusions are switched off.
+  or a full index, is treated the same way. The marker is written before the
+  owners are notified, and an answer or a drop reads the entry again right
+  before it is reported, so nothing can be attributed between the two, or by a
+  read that still holds the old entry; such a read cannot drop what was written
+  in the meantime either. Those connections carry `ambiguous` in the report,
+  and nothing recorded for them is used as evidence: not "not seen", and not a
+  reply, a reset or a drop either.
 - `--redact` covers all new fields.
 
 ## Overhead
@@ -216,7 +228,11 @@ Whenever something is missing, the normal diagnosis runs unchanged and
   extension headers and a header outside the linear part cannot be read: they
   are counted in `unparsed_packets` and switch the "not seen" conclusions off.
 - Addresses that two connections claim, or that could not be registered, are
-  not attributed to either of them; those connections carry `ambiguous`.
+  not attributed to either of them; those connections carry `ambiguous`, and
+  what was recorded for them is not reported as evidence.
+- A packet is not attributed to a connection that is over, even when its end
+  was not seen and its entry is still there: a socket in state `CLOSE` or
+  already released by its file attributes nothing.
 - The process instance is compared with the start time of `/proc`, which the
   kernel converts with 100 ticks per second; only amd64 and arm64 are
   supported. The 10 ms granularity means that a reuse within one tick can still
