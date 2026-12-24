@@ -91,13 +91,21 @@ func TestKtraceSectionReplyWithoutName(t *testing.T) {
 	if got := section(kt, "target", i18n.LangEN); !strings.Contains(got, "3 TCP packets could not be read") {
 		t.Errorf("got %q", got)
 	}
-	// An ambiguous flow neither claims that no SYN was sent nor that nothing
-	// came back.
+	// An ambiguous flow shows neither that no SYN was sent nor what was
+	// recorded for it: it may belong to the connection that claims the same
+	// addresses.
 	kt.UnparsedPackets = 0
-	kt.Flows[0].ReplySeen, kt.Flows[0].ReplyIfIndex, kt.Flows[0].Ambiguous = false, 0, true
-	kt.Flows[0].SynSent = 0
-	if got := section(kt, "target", i18n.LangEN); strings.Contains(got, "no SYN reached") ||
-		!strings.Contains(got, "two connections claim these addresses") {
-		t.Errorf("got %q", got)
+	kt.Flows[0].Ambiguous = true
+	kt.Flows[0].SynSent, kt.Flows[0].ReplySeen, kt.Flows[0].ReplyIface = 0, true, "eth0"
+	kt.Flows[0].Reset = ktrace.ResetReceived
+	kt.Flows[0].Drops = []model.KernelDrop{{Reason: "NETFILTER_DROP", Count: 2}}
+	ambiguous := section(kt, "target", i18n.LangEN)
+	for _, fact := range []string{"no SYN reached", "SYN ×", "reply via", "RST via", "dropped here"} {
+		if strings.Contains(ambiguous, fact) {
+			t.Errorf("%q in %q", fact, ambiguous)
+		}
+	}
+	if !strings.Contains(ambiguous, "two connections claim these addresses") {
+		t.Errorf("got %q", ambiguous)
 	}
 }

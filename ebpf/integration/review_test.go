@@ -661,6 +661,162 @@ func TestStaleIndexAttributesNothing(t *testing.T) {
 	stop()
 }
 
+// A socket that is no longer a connection attributes nothing, although every
+// one of its fields can still be read. Both tables can keep naming such a
+// socket when the end of the connection was missed; a peer that resets a
+// connection whose file is still open needs no lost event for that.
+func TestClosedSocketAttributesNothing(t *testing.T) {
+	l := newLab(t)
+	srv := l.listener(l.b, serverIP, 7806)
+	t.Cleanup(func() { unix.Close(srv) })
+	peers := make(chan int, 4)
+	go func() {
+		for {
+			c, _, err := unix.Accept(srv)
+			if err != nil {
+				return
+			}
+			peers <- c
+		}
+	}()
+	tr, err := tracer.Open(tracer.Config{Mode: ktrace.ModeProbe, PIDs: []int{os.Getpid()}})
+	must(t, err)
+	defer tr.Close()
+	if m := tr.Missing(); m != nil {
+		t.Fatalf("hooks are missing: %v (features %v)", m, tr.Features())
+	}
+	events, stop := eventsOf(tr)
+	conns := tr.Collection().Maps["npd_conns"]
+	index := tr.Collection().Maps["npd_tuples"]
+	drain := func() (rx, drops int) {
+		for {
+			select {
+			case e := <-events:
+				switch e.Kind {
+				case ktrace.KindRX:
+					rx++
+				case ktrace.KindDrop:
+					drops++
+				}
+			case <-time.After(400 * time.Millisecond):
+				return rx, drops
+			}
+		}
+	}
+
+	// A connection whose peer stays connected.
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	must(t, err)
+	must(t, unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1))
+	must(t, unix.Bind(fd, &unix.SockaddrInet4{Port: 40006, Addr: [4]byte{198, 51, 100, 1}}))
+	if err := unix.Connect(fd, &unix.SockaddrInet4{Port: 7806, Addr: [4]byte{198, 51, 100, 2}}); err != unix.EINPROGRESS {
+		t.Fatalf("connect: %v", err)
+	}
+	var syn ktrace.Event
+	deadline := time.After(5 * time.Second)
+	for syn.Kind == "" {
+		select {
+		case e := <-events:
+			if e.Kind == ktrace.KindTX && e.Flags&ktrace.FlagSYN != 0 {
+				syn = e
+			}
+		case <-deadline:
+			t.Fatal("the SYN was not seen")
+		}
+	}
+	if n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}, 5000); err != nil || n == 0 {
+		t.Fatalf("handshake: %v %d", err, n)
+	}
+	if e, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR); err != nil || e != 0 {
+		t.Fatalf("handshake: %v %d", err, e)
+	}
+	var peer int
+	select {
+	case peer = <-peers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer did not accept")
+	}
+	drain()
+
+	// What both tables look like when the end of a connection was missed: the
+	// entries are taken away and put back by hand. They are the same values in
+	// every phase below, so the only thing that changes is the socket itself.
+	key, c := entryOf(t, tr, syn.Conn)
+	tuple := tupleOf(syn)
+	var ix bpf.KtraceIndex
+	must(t, index.Lookup(tuple, &ix))
+	if ix.Id != syn.Conn {
+		t.Fatalf("the index names connection %d, want %d", ix.Id, syn.Conn)
+	}
+	restore := func() {
+		must(t, conns.Put(key, c))
+		must(t, index.Put(tuple, ix))
+	}
+
+	// While the socket is a connection, the entries that were put back
+	// attribute an answer.
+	restore()
+	sendTCP(t, l, syn.Dst, syn.Src, 0x04, 0) // RST
+	if rx, _ := drain(); rx != 1 {
+		t.Fatalf("open connection: %d answers, want 1", rx)
+	}
+	if _, err := unix.Write(fd, []byte("x")); err != nil {
+		t.Fatalf("the connection is not open any more: %v", err)
+	}
+
+	// The connection ends: the peer resets it. The socket object stays with
+	// its file, in state CLOSE, and keeps its cookie, its addresses and its
+	// owner.
+	must(t, unix.SetsockoptLinger(peer, unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1, Linger: 0}))
+	must(t, unix.Close(peer))
+	for end := time.Now().Add(5 * time.Second); ; {
+		var c2 bpf.KtraceConn
+		var ix2 bpf.KtraceIndex
+		if conns.Lookup(key, &c2) != nil && index.Lookup(tuple, &ix2) != nil {
+			break // the state hook saw the end and dropped both entries
+		}
+		if time.Now().After(end) {
+			t.Fatal("the end of the connection was not seen")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := unix.Write(fd, []byte("x")); err == nil {
+		t.Fatal("the connection is still open")
+	}
+	drain()
+
+	// Both tables name the socket again, as if the end had been missed.
+	restore()
+	sendTCP(t, l, syn.Dst, syn.Src, 0x04, 0)
+	if rx, drops := drain(); rx != 0 || drops != 0 {
+		t.Errorf("closed connection: %d answers, %d drops, want none", rx, drops)
+	}
+	var still bpf.KtraceIndex
+	if err := index.Lookup(tuple, &still); err == nil {
+		t.Error("the index entry of a closed connection is still there")
+	}
+
+	// The same for a packet that only the dropping hook looks at.
+	restore()
+	l.nftDrop(l.a, nftables.ChainHookInput, 40006)
+	sendTCP(t, l, syn.Dst, syn.Src, 0x10, 0) // ACK
+	if rx, drops := drain(); rx != 0 || drops != 0 {
+		t.Errorf("closed connection: %d answers, %d drops, want none", rx, drops)
+	}
+
+	// The file is closed as well: the socket is released. Whatever its memory
+	// still holds, nothing is attributed to it.
+	must(t, unix.Close(fd))
+	time.Sleep(200 * time.Millisecond) // the state hook may see the end again
+	drain()
+	restore()
+	sendTCP(t, l, syn.Dst, syn.Src, 0x10, 0)
+	if rx, drops := drain(); rx != 0 || drops != 0 {
+		t.Errorf("released connection: %d answers, %d drops, want none", rx, drops)
+	}
+	stop()
+}
+
 // A packet that is known to be TCP but whose header does not fit into the
 // linear part is counted as unreadable, and nothing is attributed.
 func TestShortPacket(t *testing.T) {

@@ -95,6 +95,14 @@ func TestKtraceRules(t *testing.T) {
 		{"no reply, but another connection claims the addresses", func(_ *model.Report, f *model.KernelFlow) {
 			f.Ambiguous = true
 		}, ""},
+		{"facts of an ambiguous flow are not evidence", func(_ *model.Report, f *model.KernelFlow) {
+			f.Ambiguous = true
+			f.Drops = []model.KernelDrop{{Reason: "NETFILTER_DROP", Direction: ktrace.DirEgress, Count: 2}}
+		}, ""},
+		{"a reset of an ambiguous flow is not evidence", func(_ *model.Report, f *model.KernelFlow) {
+			f.Ambiguous = true
+			f.Outcome, f.Reset, f.ReplyIface = ktrace.OutcomeRefused, ktrace.ResetReceived, "eth0"
+		}, ""},
 		{"no reply, dropped for a reason that proves nothing", func(_ *model.Report, f *model.KernelFlow) {
 			f.Drops = []model.KernelDrop{{Reason: "TCP_OLD_ACK", Direction: ktrace.DirIngress, Count: 1}}
 		}, ""},
