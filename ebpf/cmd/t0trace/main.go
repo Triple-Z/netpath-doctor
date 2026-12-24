@@ -66,7 +66,12 @@ func main() {
 
 	out := json.NewEncoder(os.Stdout)
 	fail := func(err error) {
-		_ = out.Encode(Line{Type: "error", Error: err.Error()})
+		msg := err.Error()
+		var ve *ebpf.VerifierError
+		if errors.As(err, &ve) && len(ve.Log) > 0 {
+			msg += " | " + strings.Join(ve.Log[max(0, len(ve.Log)-3):], " | ")
+		}
+		_ = out.Encode(Line{Type: "error", Error: msg})
 		os.Exit(1)
 	}
 	if *stats {

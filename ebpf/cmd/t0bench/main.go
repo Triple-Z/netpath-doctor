@@ -38,7 +38,13 @@ var modes = []mode{
 	{"off2", nil}, // same as off: shows the noise floor
 	{"state", []string{"-hooks", "inet_sock_set_state"}},
 	{"all", []string{"-hooks", pkt}},
+}
+
+// Only crr matches the port filter and produces events, so only there do the
+// wakeup policy and the ring size matter.
+var eventModes = []mode{
 	{"all/wake", []string{"-hooks", pkt, "-wake-bytes", "0"}},
+	{"all/4k", []string{"-hooks", pkt, "-ring", "4096"}},
 }
 
 type sample struct {
@@ -119,11 +125,11 @@ func run(workload string, secs int) (units, rate float64) {
 		n, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
 		return n, n / float64(secs)
 	}
-	args := []string{"iperf3", "-J", "-c", server, "-t", strconv.Itoa(secs)}
+	cl := []string{"iperf3", "-J", "-c", server, "-t", strconv.Itoa(secs)}
 	if workload == "udp64" {
-		args = append(args, "-u", "-b", "0", "-l", "64")
+		cl = append(cl, "-u", "-b", "0", "-l", "64")
 	}
-	out, err := in("1", args...).Output()
+	out, err := in("1", cl...).Output()
 	if err != nil {
 		log.Fatalf("iperf3: %v\n%s", err, out)
 	}
@@ -143,6 +149,14 @@ func run(workload string, secs int) (units, rate float64) {
 		return r.End.Sum.Packets, r.End.Sum.Packets / r.End.Sum.Seconds
 	}
 	return r.End.SumReceived.Bytes / 1e9, r.End.SumReceived.BPS / 1e9
+}
+
+// args makes crr count and drain real events; other workloads never match.
+func args(workload string, m mode) []string {
+	if workload == "crr" {
+		return append([]string{"-port", "7001"}, m.args...)
+	}
+	return m.args
 }
 
 func quantile(v []float64, q float64) float64 {
@@ -222,17 +236,17 @@ func main() {
 	fmt.Fprintf(os.Stderr, "kernel=%s arch=%s cpus=%d rounds=%d secs=%d\n", strings.TrimSpace(sh("uname", "-r")), runtime.GOARCH, runtime.NumCPU(), *rounds, *secs)
 	for _, w := range strings.Split(*loads, ",") {
 		run(w, 1) // warm up
+		modes := modes
+		if w == "crr" {
+			modes = append(modes[:len(modes):len(modes)], eventModes...)
+		}
 		got := map[string][]sample{}
 		for r := 0; r < *rounds; r++ {
 			for _, i := range rand.Perm(len(modes)) {
 				m := modes[i]
 				var stop func() summary
 				if m.args != nil {
-					args := m.args
-					if w == "crr" { // count and drain real events
-						args = append([]string{"-port", "7001"}, args...)
-					}
-					stop = trace(*helper, args)
+					stop = trace(*helper, args(w, m))
 				}
 				b0, t0 := cpu()
 				units, rate := run(w, *secs)
@@ -247,7 +261,7 @@ func main() {
 				_ = enc.Encode(s)
 			}
 		}
-		fmt.Fprintf(os.Stderr, "\n%s\n%-8s %34s %9s %8s %22s %10s %8s\n", w, "mode", "rate median [p25,p75] (min..max)", "vs off", "cpu", "cpu/unit median", "events", "lost")
+		fmt.Fprintf(os.Stderr, "\n%s\n%-10s %34s %9s %8s %22s %10s %8s %7s\n", w, "mode", "rate median [p25,p75] (min..max)", "vs off", "cpu", "cpu/unit median", "events", "lost", "loss%")
 		var base, baseC float64
 		for _, m := range modes {
 			var rate, c, cu []float64
@@ -261,14 +275,24 @@ func main() {
 			if m.name == "off" {
 				base, baseC = med, mc
 			}
-			fmt.Fprintf(os.Stderr, "%-9s %.4g [%.4g,%.4g] (%.4g..%.4g) %+7.1f%% %6.1f%% %10.3g %+6.1f%% %10d %8d\n", m.name, med, quantile(rate, .25), quantile(rate, .75), quantile(rate, 0), quantile(rate, 1), 100*(med/base-1), 100*quantile(c, .5), mc, 100*(mc/baseC-1), ev, lost)
+			loss := 0.0
+			if total := ev + lost; total > 0 {
+				loss = 100 * float64(lost) / float64(total)
+			}
+			fmt.Fprintf(os.Stderr, "%-10s %.4g [%.4g,%.4g] (%.4g..%.4g) %+7.1f%% %6.1f%% %10.3g %+6.1f%% %10d %8d %6.2f%%\n", m.name, med, quantile(rate, .25), quantile(rate, .75), quantile(rate, 0), quantile(rate, 1), 100*(med/base-1), 100*quantile(c, .5), mc, 100*(mc/baseC-1), ev, lost, loss)
 		}
 		for _, m := range modes[3:4] { // per-call cost, measured by the kernel
-			stop := trace(*helper, append([]string{"-stats"}, m.args...))
+			stop := trace(*helper, append([]string{"-stats"}, args(w, m)...))
 			run(w, *secs)
 			x := stop()
 			fmt.Fprintf(os.Stderr, "  %s ns/call:", m.name)
-			for h, n := range x.Runs {
+			hooks := make([]string, 0, len(x.Runs))
+			for h := range x.Runs {
+				hooks = append(hooks, h)
+			}
+			sort.Strings(hooks)
+			for _, h := range hooks {
+				n := x.Runs[h]
 				if n > 0 {
 					fmt.Fprintf(os.Stderr, " %s=%.0f(n=%d)", h, float64(x.RunNs[h])/float64(n), n)
 				}

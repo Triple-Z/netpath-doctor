@@ -39,7 +39,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends clang-18 llvm-18 libbpf-dev >/dev/null
       - run: |
           BPF2GO_CC=clang-18 BPF2GO_STRIP=llvm-strip-18 \
-          BPF2GO_CFLAGS="-I/usr/include/$(uname -m)-linux-gnu" go generate ./bpf
+          C_INCLUDE_PATH="/usr/include/$(uname -m)-linux-gnu" go generate ./bpf
           sha256sum bpf/ktrace_bpfel.o
           git diff --exit-code -- bpf
       - run: go vet ./...
@@ -74,19 +74,51 @@ jobs:
           go build -trimpath -o bin/t0trace-$(go env GOARCH) ./cmd/t0trace
           go build -trimpath -o bin/t0bench-$(go env GOARCH) ./cmd/t0bench
           go test -c -o bin/t0.test ./t0
+      - name: Attach as root
+        working-directory: ebpf/t0
+        run: sudo env T0=1 ../bin/t0.test -test.v -test.run 'TestAttach|TestNonGPL'
       - name: Integration
         working-directory: ebpf/t0
         run: sudo env T0=1 ../bin/t0.test -test.v
-      - name: Overhead
-        if: ${{ startsWith(matrix.os, 'ubuntu-24.04') }}
+      - name: Lockdown
+        working-directory: ebpf/t0
         run: |
+          echo integrity | sudo tee /sys/kernel/security/lockdown
+          sudo env T0=1 ../bin/t0.test -test.v -test.run 'TestAttach|TestSYN$|TestLocalNftDrop'
+          echo confidentiality | sudo tee /sys/kernel/security/lockdown
+          if sudo ../bin/t0trace-$(go env GOARCH) </dev/null; then echo 'loaded under confidentiality'; exit 1; fi
+
+  # One runner per workload: they are timing sensitive and must not overlap.
+  bench:
+    name: Overhead ${{ matrix.workload }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        workload: [tcp, udp64, crr, crr-other]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ebpf/go.mod
+          cache: false
+      - run: |
+          export CGO_ENABLED=0
+          go build -trimpath -o bin/t0trace-$(go env GOARCH) ./cmd/t0trace
+          go build -trimpath -o bin/t0bench-$(go env GOARCH) ./cmd/t0bench
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends iperf3 >/dev/null
-          sudo ./bin/t0bench-$(go env GOARCH) -rounds 10 >bench.jsonl
+          grep -m1 'model name' /proc/cpuinfo || true
+          sudo ./bin/t0bench-$(go env GOARCH) -rounds 10 -workloads ${{ matrix.workload }} >bench.jsonl
           echo '--- samples'; cat bench.jsonl
 
-  vm:
-    name: VM ${{ matrix.arch }} ${{ matrix.kernel }}
+  # These images have neither veth nor nftables: loading and cleanup only.
+  load:
+    name: Load ${{ matrix.arch }} ${{ matrix.kernel }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -115,4 +147,77 @@ jobs:
           userland=()
           if [ "${{ matrix.arch }}" = arm64 ]; then userland=(-userland alpine); fi
           vimto -sudo -memory size=1G -smp cpus=2 -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} "${userland[@]}" -- \
+            go test -v -count=1 -timeout 15m -run 'TestAttach|TestNonGPL|TestCapabilities|TestCleanup' ./t0
+
+  kernel:
+    name: Kernel ${{ matrix.version }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        version: ['6.1.196', '7.3.11']
+        include:
+          - version: '6.1.196'
+            sha256: b344a808ebdd09b5fe3395c21f26b11db7579f3d424e2688e49b75d93d202e5c
+          - version: '7.3.11'
+            sha256: 8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ebpf/bin/vmlinuz
+          key: t0-kernel-${{ matrix.version }}-${{ matrix.arch }}-${{ hashFiles('ebpf/testkernel/*') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential flex bison bc libelf-dev libssl-dev libdw-dev dwarves python3 cpio xz-utils kmod >/dev/null
+          pahole --version; gcc --version | head -1
+          ./testkernel/build.sh ${{ matrix.version }} ${{ matrix.sha256 }} bin/vmlinuz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-${{ matrix.version }}-${{ matrix.arch }}
+          path: ebpf/bin/vmlinuz
+          retention-days: 7
+
+  vm:
+    name: VM ${{ matrix.arch }} ${{ matrix.kernel }}
+    needs: kernel
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        kernel: ['6.1.196', '7.3.11']
+    env:
+      CGO_ENABLED: '0'
+      GOARCH: ${{ matrix.arch }}
+      T0: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ebpf/go.mod
+          cache: false
+      - uses: go-vimto/vimto@ba5e860b2dab74788ee9ab69e962d1e892b59f76 # v0.5.0
+        with:
+          qemu_arch: ${{ matrix.arch }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernel-${{ matrix.kernel }}-${{ matrix.arch }}
+          path: ebpf/bin/kernel
+      - run: go build -trimpath -o bin/t0trace-${{ matrix.arch }} ./cmd/t0trace
+      - name: Integration
+        run: |
+          userland=()
+          if [ "${{ matrix.arch }}" = arm64 ]; then userland=(-userland alpine); fi
+          vimto -sudo -memory size=1G -smp cpus=2 -kernel bin/kernel/vmlinuz "${userland[@]}" -- \
             go test -v -count=1 -timeout 15m ./t0

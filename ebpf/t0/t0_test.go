@@ -75,7 +75,11 @@ type helper struct {
 
 func start(t *testing.T, args ...string) (*helper, error) {
 	t.Helper()
-	cmd := exec.Command(helperPath(), args...)
+	return launch(t, exec.Command(helperPath(), args...))
+}
+
+func launch(t *testing.T, cmd *exec.Cmd) (*helper, error) {
+	t.Helper()
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -131,9 +135,11 @@ func must(t *testing.T, err error) {
 }
 
 const (
-	clientIP = "198.51.100.1"
-	serverIP = "198.51.100.2"
-	remoteIP = "203.0.113.9"
+	clientIP  = "198.51.100.1"
+	serverIP  = "198.51.100.2"
+	remoteIP  = "203.0.113.9"
+	clientIP6 = "2001:db8::1"
+	serverIP6 = "2001:db8::2"
 )
 
 type lab struct {
@@ -179,7 +185,8 @@ func (l *lab) veth(a, b, ipA, ipB string) uint32 {
 		must(l.t, err)
 		must(l.t, netlink.LinkSetUp(k))
 		if ip != "" {
-			ad, _ := netlink.ParseAddr(ip + "/24")
+			ad, err := netlink.ParseAddr(ip + "/24")
+			must(l.t, err)
 			must(l.t, netlink.AddrAdd(k, ad))
 		}
 		return uint32(k.Attrs().Index)
@@ -188,19 +195,44 @@ func (l *lab) veth(a, b, ipA, ipB string) uint32 {
 	return up(a, ipA)
 }
 
+func (l *lab) addr(ns netns.NsHandle, link, cidr string) {
+	l.t.Helper()
+	l.in(ns, func() {
+		k, err := netlink.LinkByName(link)
+		must(l.t, err)
+		ad, err := netlink.ParseAddr(cidr)
+		must(l.t, err)
+		if ad.IP.To4() == nil {
+			ad.Flags = unix.IFA_F_NODAD // usable at once
+		}
+		must(l.t, netlink.AddrAdd(k, ad))
+	})
+}
+
 func sysctl(t *testing.T, key, val string) {
 	t.Helper()
 	must(t, os.WriteFile("/proc/sys/net/ipv4/"+key, []byte(val), 0o644))
 }
 
-func sockaddr(ip string, port int) *unix.SockaddrInet4 {
-	return &unix.SockaddrInet4{Port: port, Addr: netip.MustParseAddr(ip).As4()}
+func ipDomain(ip string) int {
+	if netip.MustParseAddr(ip).Is4() {
+		return unix.AF_INET
+	}
+	return unix.AF_INET6
+}
+
+func sockaddr(ip string, port int) unix.Sockaddr {
+	a := netip.MustParseAddr(ip)
+	if a.Is4() {
+		return &unix.SockaddrInet4{Port: port, Addr: a.As4()}
+	}
+	return &unix.SockaddrInet6{Port: port, Addr: a.As16()}
 }
 
 func (l *lab) listen(ip string, port int) {
 	l.t.Helper()
 	l.in(l.b, func() {
-		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		fd, err := unix.Socket(ipDomain(ip), unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 		must(l.t, err)
 		must(l.t, unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1))
 		must(l.t, unix.Bind(fd, sockaddr(ip, port)))
@@ -220,7 +252,7 @@ func (l *lab) listen(ip string, port int) {
 
 // connect runs on the locked thread so that the socket belongs to namespace a.
 func connect(ip string, port int, timeout time.Duration) error {
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	fd, err := unix.Socket(ipDomain(ip), unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
@@ -335,21 +367,65 @@ func TestSYN(t *testing.T) {
 	}
 }
 
+func TestSYN6(t *testing.T) {
+	l := newLab(t)
+	l.addr(l.a, "a1", clientIP6+"/64")
+	l.addr(l.b, "b1", serverIP6+"/64")
+	l.listen(serverIP6, 8086)
+	h := l.trace(8086, "-wake-bytes", "0")
+	must(t, connect(serverIP6, 8086, 5*time.Second))
+	time.Sleep(200 * time.Millisecond)
+	ev, sum := h.finish()
+	dump(t, ev, sum)
+	client := "[" + clientIP6 + "]:"
+	server := "[" + serverIP6 + "]:8086"
+	if n := count(ev, func(e line) bool {
+		return e.Kind == "state" && e.Old == 7 && e.New == 2 && int(e.TGID) == os.Getpid() &&
+			strings.HasPrefix(e.Src, client) && strings.HasSuffix(e.Dst, server)
+	}); n != 1 {
+		t.Errorf("CLOSE->SYN_SENT by this process: %d", n)
+	}
+	if n := count(ev, func(e line) bool {
+		return e.Kind == "state" && e.Old == 2 && e.New == 1 &&
+			strings.HasPrefix(e.Src, client) && strings.HasSuffix(e.Dst, server)
+	}); n != 1 {
+		t.Errorf("SYN_SENT->ESTABLISHED: %d", n)
+	}
+	if n := count(ev, func(e line) bool {
+		return e.Kind == "tx" && isSYN(e) && strings.HasPrefix(e.Src, client) &&
+			strings.HasSuffix(e.Dst, server) && e.IfIndex == l.ifindex
+	}); n != 1 {
+		t.Errorf("SYN on the client interface: %d", n)
+	}
+	if n := count(ev, func(e line) bool {
+		return e.Kind == "rx" && isSYNACK(e) && strings.HasPrefix(e.Dst, client) &&
+			strings.HasSuffix(e.Src, server)
+	}); n != 1 {
+		t.Errorf("SYN-ACK on the client interface: %d", n)
+	}
+	if n := count(ev, func(e line) bool { return e.Kind == "drop" }); n != 0 || sum.Lost != 0 {
+		t.Errorf("drops=%d lost=%d", n, sum.Lost)
+	}
+}
+
 func TestLocalNftDrop(t *testing.T) {
 	l := newLab(t)
 	l.listen(serverIP, 8081)
 	l.nftDrop(l.a, nftables.ChainHookOutput, 8081)
 	h := l.trace(8081)
-	if err := connect(serverIP, 8081, 1500*time.Millisecond); err != unix.ETIMEDOUT {
+	if err := connect(serverIP, 8081, 500*time.Millisecond); err != unix.ETIMEDOUT {
 		t.Errorf("connect: %v", err)
 	}
 	ev, sum := h.finish()
 	dump(t, ev, sum)
-	if n := count(ev, func(e line) bool { return e.Kind == "drop" && isSYN(e) && e.Reason == "NETFILTER_DROP" }); n < 1 {
-		t.Error("no NETFILTER_DROP for the SYN")
+	if n := count(ev, func(e line) bool { return e.Kind == "drop" && isSYN(e) && e.Reason == "NETFILTER_DROP" }); n != 1 {
+		t.Errorf("NETFILTER_DROP for the SYN: %d", n)
 	}
 	if n := count(ev, func(e line) bool { return e.Kind == "tx" }); n != 0 {
 		t.Errorf("%d packets left although dropped", n)
+	}
+	if sum.Lost != 0 {
+		t.Errorf("lost=%d", sum.Lost)
 	}
 }
 
@@ -460,6 +536,134 @@ func TestLossIsReported(t *testing.T) {
 	t.Logf("lost=%d", sum.Lost)
 	if sum.Lost == 0 {
 		t.Error("overflow went unreported")
+	}
+}
+
+// A refused connection shows the RST and the interface it came from.
+func TestRefused(t *testing.T) {
+	l := newLab(t)
+	h := l.trace(8087)
+	if err := connect(serverIP, 8087, 5*time.Second); err != unix.ECONNREFUSED {
+		t.Errorf("connect: %v", err)
+	}
+	ev, sum := h.finish()
+	dump(t, ev, sum)
+	if n := count(ev, func(e line) bool { return e.Kind == "rx" && e.Flags&0x04 != 0 && e.IfIndex == l.ifindex }); n != 1 {
+		t.Errorf("RST on the client interface: %d", n)
+	}
+	if n := count(ev, func(e line) bool { return e.Kind == "drop" }); n != 0 || sum.Lost != 0 {
+		t.Errorf("drops=%d lost=%d", n, sum.Lost)
+	}
+}
+
+// answerSYN replies to every IPv4 SYN read from the TUN device, as a local
+// proxy does.
+func answerSYN(fd int, done chan struct{}) {
+	sum := func(b []byte, s uint32) uint16 {
+		for i := 0; i+1 < len(b); i += 2 {
+			s += uint32(b[i])<<8 | uint32(b[i+1])
+		}
+		for s>>16 != 0 {
+			s = s&0xffff + s>>16
+		}
+		return ^uint16(s)
+	}
+	buf := make([]byte, 2048)
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		p := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		if n, _ := unix.Poll(p, 50); n <= 0 {
+			continue
+		}
+		n, err := unix.Read(fd, buf)
+		if err != nil || n < 40 || buf[0] != 0x45 || buf[9] != 6 || buf[33]&0x12 != 0x02 {
+			continue
+		}
+		r := make([]byte, 40)
+		r[0], r[3], r[8], r[9] = 0x45, 40, 64, 6
+		copy(r[12:16], buf[16:20])
+		copy(r[16:20], buf[12:16])
+		binary.BigEndian.PutUint16(r[10:], sum(r[:20], 0))
+		copy(r[20:22], buf[22:24])
+		copy(r[22:24], buf[20:22])
+		binary.BigEndian.PutUint32(r[24:], 1)
+		binary.BigEndian.PutUint32(r[28:], binary.BigEndian.Uint32(buf[24:])+1)
+		r[32], r[33], r[34] = 0x50, 0x12, 0xff
+		// Pseudo header: addresses, protocol 6, TCP length 20.
+		binary.BigEndian.PutUint16(r[36:], sum(r[12:], 6+20))
+		_, _ = unix.Write(fd, r)
+	}
+}
+
+// The handshake is completed by a program behind a TUN device: both the SYN
+// and the SYN-ACK must be seen on that device.
+func TestTUN(t *testing.T) {
+	l := newLab(t)
+	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	must(t, err)
+	ifr, err := unix.NewIfreq("tun0")
+	must(t, err)
+	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
+	must(t, unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr))
+	k, err := netlink.LinkByName("tun0")
+	must(t, err)
+	must(t, netlink.LinkSetUp(k))
+	l.addr(l.a, "tun0", "192.0.2.1/24")
+	idx := uint32(k.Attrs().Index)
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() { answerSYN(fd, done); close(stopped) }()
+	t.Cleanup(func() { close(done); <-stopped; unix.Close(fd) })
+	h := l.trace(8088)
+	must(t, connect("192.0.2.9", 8088, 5*time.Second))
+	ev, sum := h.finish()
+	dump(t, ev, sum)
+	if n := count(ev, func(e line) bool { return e.Kind == "tx" && isSYN(e) && e.IfIndex == idx }); n != 1 {
+		t.Errorf("SYN handed to tun0: %d", n)
+	}
+	if n := count(ev, func(e line) bool { return e.Kind == "rx" && isSYNACK(e) && e.IfIndex == idx }); n != 1 {
+		t.Errorf("SYN-ACK injected through tun0: %d", n)
+	}
+}
+
+// A user without root needs CAP_BPF and CAP_PERFMON, and nothing else.
+func TestCapabilities(t *testing.T) {
+	dir, err := os.MkdirTemp("", "t0caps")
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	must(t, os.Chmod(dir, 0o755))
+	b, err := os.ReadFile(helperPath())
+	must(t, err)
+	bin := filepath.Join(dir, "t0trace")
+	must(t, os.WriteFile(bin, b, 0o755))
+	for _, c := range []struct {
+		name string
+		caps []uintptr
+		ok   bool
+	}{
+		{"bpf+perfmon", []uintptr{unix.CAP_BPF, unix.CAP_PERFMON}, true},
+		{"bpf", []uintptr{unix.CAP_BPF}, false},
+		{"none", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command(bin)
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Credential:  &syscall.Credential{Uid: 65534, Gid: 65534},
+				AmbientCaps: c.caps,
+			}
+			h, err := launch(t, cmd)
+			if (err == nil) != c.ok {
+				t.Fatalf("loaded=%v, want %v: %v", err == nil, c.ok, err)
+			}
+			if err != nil {
+				t.Log(err)
+				return
+			}
+			h.finish()
+		})
 	}
 }
 
