@@ -349,6 +349,10 @@ func connectRole() {
 	runtime.LockOSThread()
 	var b [1]byte
 	_, _ = os.Stdin.Read(b[:])
+	if p := os.Getenv("NPD_SETUID"); p != "" {
+		// The same process, with the credentials of another user from here on.
+		_ = unix.Exec(p, []string{p}, []string{"NPD_ROLE=connect", "NPD_CONNECT=" + os.Getenv("NPD_CONNECT")})
+	}
 	for _, job := range strings.Split(os.Getenv("NPD_CONNECT"), ";") {
 		f := strings.Fields(job)
 		port, _ := strconv.Atoi(f[1])

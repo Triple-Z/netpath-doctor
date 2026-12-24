@@ -20,10 +20,12 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/google/nftables"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	"github.com/Triple-Z/netpath-doctor/ebpf/internal/tracer"
 	"github.com/Triple-Z/netpath-doctor/internal/ktrace"
+	"github.com/Triple-Z/netpath-doctor/internal/model"
 )
 
 // helper starts netpath-doctor-ebpf directly.
@@ -107,6 +109,20 @@ func mapsLeft(ids []ebpf.MapID) (n int) {
 		}
 	}
 	return
+}
+
+// waitLoaded blocks until n of our programs are loaded and attached: how long
+// that takes differs a lot between real and emulated machines.
+func waitLoaded(t *testing.T, n int) {
+	t.Helper()
+	for i := 0; i < 3000; i++ {
+		if p, _ := loaded(t); len(p) == n {
+			time.Sleep(200 * time.Millisecond)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%d programs were not loaded", n)
 }
 
 // onceLoaded calls f as soon as n of our programs are loaded: how long that
@@ -216,6 +232,14 @@ func TestCleanupDoctor(t *testing.T) {
 // connector starts a process that opens connections once told to.
 func connector(t *testing.T, uid uint32, jobs string) (pid int, run func()) {
 	t.Helper()
+	return connectorAs(t, uid, uid, jobs, "")
+}
+
+// connectorAs starts such a process with a group of its own and, with setuid,
+// makes it exec a set-uid copy of itself before it connects: the PID stays,
+// the real UID stays, the other UIDs become root.
+func connectorAs(t *testing.T, uid, gid uint32, jobs, setuid string) (pid int, run func()) {
+	t.Helper()
 	self, err := os.Executable()
 	must(t, err)
 	b, err := os.ReadFile(self)
@@ -226,8 +250,8 @@ func connector(t *testing.T, uid uint32, jobs string) (pid int, run func()) {
 	}
 	c := exec.Command(exe)
 	c.Dir = "/"
-	c.Env = []string{"NPD_ROLE=connect", "NPD_CONNECT=" + jobs}
-	c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: uid}}
+	c.Env = []string{"NPD_ROLE=connect", "NPD_CONNECT=" + jobs, "NPD_SETUID=" + setuid}
+	c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: gid}}
 	in, err := c.StdinPipe()
 	must(t, err)
 	must(t, c.Start())
@@ -456,4 +480,153 @@ func TestLockdown(t *testing.T) {
 	if !r.Probes.TCP[0].OK {
 		t.Error("the probe itself must not be affected")
 	}
+}
+
+// As root, a helper in a directory that a group may write is refused: every
+// member of that group could put another program in its place. The same file
+// in a directory only root can change is started.
+func TestHelperInWritableDirectory(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(binDir, "netpath-doctor-ebpf"))
+	must(t, err)
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		want string
+	}{
+		{"group writable", 0o775, ktrace.ReasonHelperUntrusted},
+		{"root only", 0o755, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(binDir, strings.ReplaceAll(tc.name, " ", "-"))
+			must(t, os.MkdirAll(dir, 0o755))
+			must(t, os.Chmod(dir, tc.mode))
+			h := filepath.Join(dir, "helper")
+			must(t, os.WriteFile(h, b, 0o755))
+			l := newLab(t)
+			l.listen(l.b, serverIP, 7501)
+			r := report(t, doctor("--ebpf", "--ebpf-helper", h, "--no-http", serverIP+":7501"))
+			if r.KernelTrace == nil || r.KernelTrace.ReasonCode != tc.want {
+				t.Errorf("%+v", r.KernelTrace)
+			}
+			if tc.want == "" && (r.KernelTrace.Status != "ok" || len(r.KernelTrace.Flows) != 1) {
+				t.Errorf("%+v", r.KernelTrace)
+			}
+			if !r.Probes.TCP[0].OK {
+				t.Error("the probe itself must not be affected")
+			}
+		})
+	}
+}
+
+// An answer that arrived on a device which is gone when the report is written
+// was still seen. The second probe waits for its timeout, so the device can be
+// removed after the first handshake and before the report is built.
+func TestReplyOnVanishedInterface(t *testing.T) {
+	l := newLab(t)
+	l.listen(l.b, serverIP, 7502)
+	c := doctor("--ebpf", "--no-http", "--timeout", "2s", serverIP+":7502")
+	c.Env = append(c.Env, "HTTPS_PROXY=http://198.51.100.77:9") // black hole
+	var out bytes.Buffer
+	c.Stdout, c.Stderr = &out, &out
+	must(t, c.Start())
+	waitLoaded(t, 4)
+	time.Sleep(500 * time.Millisecond) // the direct handshake is done
+	// The calling goroutine is locked to a thread of namespace a.
+	k, err := netlink.LinkByIndex(l.a1)
+	must(t, err)
+	must(t, netlink.LinkDel(k))
+	must(t, c.Wait())
+	r := &model.Report{}
+	must(t, json.Unmarshal(out.Bytes(), r))
+	if r.KernelTrace == nil {
+		t.Fatalf("no trace")
+	}
+	var direct *model.KernelFlow
+	for i, f := range r.KernelTrace.Flows {
+		if f.Mode == "direct" {
+			direct = &r.KernelTrace.Flows[i]
+		}
+	}
+	if direct == nil {
+		t.Fatalf("%+v", r.KernelTrace.Flows)
+	}
+	if !direct.ReplySeen || direct.ReplyIface != "" || direct.ReplyIfIndex != l.a1 {
+		t.Errorf("%+v", direct)
+	}
+	if finding(r, "KTRACE_SYN_NO_REPLY") != nil && direct.Outcome == ktrace.OutcomeTimeout {
+		t.Error("the answer was not taken into account")
+	}
+}
+
+// The filter is the user, not the group: a process of the caller in a group of
+// its own is still its own.
+func TestOwnProcessWithAnotherGroup(t *testing.T) {
+	l := newLab(t)
+	l.listen(l.b, serverIP, 7503)
+	h := cappedHelper(t, "own-group")
+	pid, run := connectorAs(t, nobody, 100, serverIP+" 7503 3", "")
+	c := asNobody(doctor("--ebpf", "--ebpf-helper", h, "--watch", "3s", "--pid", fmt.Sprint(pid)))
+	var out bytes.Buffer
+	c.Stdout, c.Stderr = &out, &out
+	must(t, c.Start())
+	waitLoaded(t, 1)
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "Uid:") || strings.HasPrefix(line, "Gid:") {
+				t.Logf("%s", line)
+			}
+		}
+	}
+	run()
+	must(t, c.Wait())
+	r := &model.Report{}
+	must(t, json.Unmarshal(out.Bytes(), r))
+	if len(r.KernelTrace.Flows) != 3 {
+		t.Errorf("%+v", r.KernelTrace)
+	}
+}
+
+// A process that execs a set-uid program keeps its real UID and is no longer
+// the caller's: from then on nothing it does is reported.
+func TestSetuidAfterStart(t *testing.T) {
+	l := newLab(t)
+	l.listen(l.b, serverIP, 7504)
+	h := cappedHelper(t, "setuid")
+	dir := filepath.Dir(h)
+	self, err := os.Executable()
+	must(t, err)
+	b, err := os.ReadFile(self)
+	must(t, err)
+	su := filepath.Join(dir, "setuid-connector")
+	must(t, os.WriteFile(su, b, 0o755))
+	must(t, os.Chown(su, 0, 0))
+	must(t, os.Chmod(su, 0o4755))
+	pid, run := connectorAs(t, nobody, nobody, serverIP+" 7504 3", su)
+	c := asNobody(doctor("--ebpf", "--ebpf-helper", h, "--watch", "4s", "--pid", fmt.Sprint(pid)))
+	var out bytes.Buffer
+	c.Stdout, c.Stderr = &out, &out
+	must(t, c.Start())
+	onceLoaded(t, 1, run)
+	must(t, c.Wait())
+	r := &model.Report{}
+	must(t, json.Unmarshal(out.Bytes(), r))
+	if r.KernelTrace == nil || r.KernelTrace.Status != "ok" || len(r.KernelTrace.Flows) != 0 {
+		t.Errorf("%+v", r.KernelTrace)
+	}
+}
+
+// cappedHelper is a copy of the helper with CAP_BPF and CAP_PERFMON on a file
+// system that keeps file capabilities.
+func cappedHelper(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(binDir, "netpath-doctor-ebpf"))
+	must(t, err)
+	dir := filepath.Join(binDir, "suid-"+name)
+	must(t, os.MkdirAll(dir, 0o755))
+	must(t, unix.Mount("tmpfs", dir, "tmpfs", 0, "mode=755"))
+	t.Cleanup(func() { _ = unix.Unmount(dir, unix.MNT_DETACH) })
+	h := filepath.Join(dir, "helper")
+	must(t, os.WriteFile(h, b, 0o755))
+	setcap(t, h, unix.CAP_BPF, unix.CAP_PERFMON)
+	return h
 }

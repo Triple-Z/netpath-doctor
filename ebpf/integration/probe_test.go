@@ -3,12 +3,15 @@
 package integration
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -335,4 +338,58 @@ func TestHTTPS(t *testing.T) {
 	if finding(r, "HTTP_OK") == nil {
 		t.Error("the HTTPS probes did not run")
 	}
+}
+
+// A TCP fragment that is not the first one cannot be read by the programs. It
+// may have been the answer, so "not seen" proves nothing any more.
+func TestUnparsedPacket(t *testing.T) {
+	l := newLab(t)
+	l.nftDrop(l.b, nftables.ChainHookInput, 7601) // the server never answers
+	c := doctor("--ebpf", "--no-http", "--timeout", "1500ms", serverIP+":7601")
+	var out bytes.Buffer
+	c.Stdout, c.Stderr = &out, &out
+	must(t, c.Start())
+	waitLoaded(t, 4)
+	must(t, sendFragment(t, l))
+	must(t, c.Wait())
+	r := &model.Report{}
+	must(t, json.Unmarshal(out.Bytes(), r))
+	kt := r.KernelTrace
+	if kt == nil || kt.Status != "ok" || kt.LostEvents != 0 || kt.UnparsedPackets == 0 {
+		t.Fatalf("%+v", kt)
+	}
+	if finding(r, "KTRACE_SYN_NO_REPLY") != nil {
+		t.Error("absence was claimed although a packet could not be read")
+	}
+	if len(kt.Flows) != 1 || kt.Flows[0].SynSent == 0 {
+		t.Errorf("%+v", kt.Flows)
+	}
+}
+
+// sendFragment sends a TCP fragment that is not the first one from b to a.
+func sendFragment(t *testing.T, l *lab) error {
+	t.Helper()
+	p := make([]byte, 20+20)
+	p[0] = 0x45 // version 4, 20 bytes
+	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	p[6], p[7] = 0x00, 0x40 // fragment offset 8 bytes, no more fragments
+	p[8], p[9] = 64, 6      // TTL, TCP
+	copy(p[12:16], net.ParseIP(serverIP).To4())
+	copy(p[16:20], net.ParseIP(clientIP).To4())
+	tcp := p[20:]
+	binary.BigEndian.PutUint16(tcp[0:], 7601)
+	binary.BigEndian.PutUint16(tcp[2:], 40000)
+	tcp[12], tcp[13] = 5<<4, 0x12 // data offset, SYN|ACK
+	var err error
+	l.in(l.b, func() {
+		var fd int
+		if fd, err = unix.Socket(unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_RAW); err != nil {
+			return
+		}
+		defer unix.Close(fd)
+		var a [4]byte
+		copy(a[:], net.ParseIP(clientIP).To4())
+		err = unix.Sendto(fd, p, 0, &unix.SockaddrInet4{Addr: a})
+	})
+	return err
 }
