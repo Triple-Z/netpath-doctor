@@ -12,7 +12,8 @@ make -s defconfig
 scripts/kconfig/merge_config.sh -m .config "$here/config" >/dev/null
 make -s olddefconfig
 for o in VETH TUN NET_NS NF_TABLES NF_TABLES_IPV4 BPF_SYSCALL BPF_JIT BPF_EVENTS \
-	DEBUG_INFO_BTF 9P_FS OVERLAY_FS NET_9P_VIRTIO VIRTIO_NET; do
+	DEBUG_INFO_BTF 9P_FS OVERLAY_FS NET_9P_VIRTIO VIRTIO_NET \
+	SECURITYFS DEBUG_FS TRACING; do
 	grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o is missing"; missing=1; }
 done
 [ -z "${missing:-}" ]
