@@ -35,6 +35,8 @@ var version = "dev"
 const (
 	maxLimit = 5 * time.Minute
 	maxPIDs  = 1024
+	// revalidate is how often the followed processes are checked again.
+	revalidate = 200 * time.Millisecond
 )
 
 type request struct {
@@ -144,6 +146,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, stop <-chan o
 		}
 		return fail(&tracer.Failure{Reason: ktrace.ReasonProcessNotFound, Text: "no such process"})
 	}
+	// The instance of every process is remembered: a PID that is reused, or a
+	// process that changes its credentials, is not followed any more.
+	starts := map[int]uint64{}
+	for _, pid := range pids {
+		start, ok := host.Start(pid)
+		if !ok {
+			return fail(&tracer.Failure{Reason: ktrace.ReasonProcessNotFound, Text: "no such process"})
+		}
+		starts[pid] = start
+	}
 	// Kernels before 5.11 charge maps to this limit. It only affects us.
 	_ = unix.Setrlimit(unix.RLIMIT_MEMLOCK, &unix.Rlimit{Cur: unix.RLIM_INFINITY, Max: unix.RLIM_INFINITY})
 	t, err := tracer.Open(tracer.Config{Mode: req.mode, PIDs: pids, UID: uid})
@@ -164,14 +176,35 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, stop <-chan o
 		return 1
 	}
 
+	// Every so often the followed processes are checked again: one that is
+	// gone, that was replaced by another process with the same PID, or that
+	// changed its credentials is not followed any more.
+	var next time.Time
+	check := func() {
+		if now := time.Now(); now.After(next) {
+			next = now.Add(revalidate)
+			for pid, start := range starts {
+				if !host.Still(pid, start, uid) {
+					_ = t.Unfollow(pid)
+					delete(starts, pid)
+				}
+			}
+		}
+	}
+	idle := func() error {
+		check()
+		return buf.Flush()
+	}
+
 	eof := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, stdin); close(eof) }()
 	read := make(chan error, 1)
 	go func() {
 		// One write per event would cost more than observing it.
 		read <- t.Read(func(e *ktrace.Event) error {
+			check()
 			return enc.Encode(ktrace.Message{Type: ktrace.TypeEvent, Event: e})
-		}, buf.Flush)
+		}, idle)
 	}()
 
 	limit := time.NewTimer(req.limit)
@@ -198,12 +231,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, stop <-chan o
 	if err != nil {
 		return fail(fmt.Errorf("lost counter: %w", err))
 	}
+	unparsed, err := t.Unparsed()
+	if err != nil {
+		return fail(fmt.Errorf("unparsed counter: %w", err))
+	}
 	if expired {
 		return fail(&tracer.Failure{Reason: ktrace.ReasonTimeout, Text: "the hard time limit of the helper was reached"})
 	}
 	var now unix.Timespec
 	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &now)
-	if err := send(ktrace.Message{Type: ktrace.TypeSummary, Lost: lost, Now: now.Nano()}); err != nil {
+	if err := send(ktrace.Message{Type: ktrace.TypeSummary, Lost: lost, Unparsed: unparsed, Now: now.Nano()}); err != nil {
 		return 1
 	}
 	return 0

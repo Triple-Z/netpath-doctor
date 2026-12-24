@@ -14,10 +14,12 @@ import (
 )
 
 type KtraceConn struct {
-	_    structs.HostLayout
-	Id   uint64
-	Wire KtraceTuple
-	Sock KtraceTuple
+	_       structs.HostLayout
+	Id      uint64
+	Wire    KtraceTuple
+	Sock    KtraceTuple
+	Simopen uint8
+	Pad     [7]uint8
 }
 
 type KtraceEvent struct {
@@ -63,6 +65,7 @@ const (
 	KtraceMapNpdLost     = "npd_lost"
 	KtraceMapNpdPids     = "npd_pids"
 	KtraceMapNpdTuples   = "npd_tuples"
+	KtraceMapNpdUnparsed = "npd_unparsed"
 	KtraceProgNpdDrop    = "npd_drop"
 	KtraceProgNpdReceive = "npd_receive"
 	KtraceProgNpdState   = "npd_state"
@@ -128,11 +131,12 @@ type KtraceProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type KtraceMapSpecs struct {
-	NpdConns  *ebpf.MapSpec `ebpf:"npd_conns"`
-	NpdEvents *ebpf.MapSpec `ebpf:"npd_events"`
-	NpdLost   *ebpf.MapSpec `ebpf:"npd_lost"`
-	NpdPids   *ebpf.MapSpec `ebpf:"npd_pids"`
-	NpdTuples *ebpf.MapSpec `ebpf:"npd_tuples"`
+	NpdConns    *ebpf.MapSpec `ebpf:"npd_conns"`
+	NpdEvents   *ebpf.MapSpec `ebpf:"npd_events"`
+	NpdLost     *ebpf.MapSpec `ebpf:"npd_lost"`
+	NpdPids     *ebpf.MapSpec `ebpf:"npd_pids"`
+	NpdTuples   *ebpf.MapSpec `ebpf:"npd_tuples"`
+	NpdUnparsed *ebpf.MapSpec `ebpf:"npd_unparsed"`
 }
 
 // KtraceVariableSpecs contains global variables before they are loaded into the kernel.
@@ -168,11 +172,12 @@ func (o *KtraceObjects) Close() error {
 //
 // It can be passed to LoadKtraceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type KtraceMaps struct {
-	NpdConns  *ebpf.Map `ebpf:"npd_conns"`
-	NpdEvents *ebpf.Map `ebpf:"npd_events"`
-	NpdLost   *ebpf.Map `ebpf:"npd_lost"`
-	NpdPids   *ebpf.Map `ebpf:"npd_pids"`
-	NpdTuples *ebpf.Map `ebpf:"npd_tuples"`
+	NpdConns    *ebpf.Map `ebpf:"npd_conns"`
+	NpdEvents   *ebpf.Map `ebpf:"npd_events"`
+	NpdLost     *ebpf.Map `ebpf:"npd_lost"`
+	NpdPids     *ebpf.Map `ebpf:"npd_pids"`
+	NpdTuples   *ebpf.Map `ebpf:"npd_tuples"`
+	NpdUnparsed *ebpf.Map `ebpf:"npd_unparsed"`
 }
 
 func (m *KtraceMaps) Close() error {
@@ -182,6 +187,7 @@ func (m *KtraceMaps) Close() error {
 		m.NpdLost,
 		m.NpdPids,
 		m.NpdTuples,
+		m.NpdUnparsed,
 	)
 }
 

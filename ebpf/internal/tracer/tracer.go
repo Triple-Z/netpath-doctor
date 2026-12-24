@@ -128,8 +128,16 @@ func loadUsable(groups [][]hook, load func([][]hook) error) (missing, err error)
 	return missing, load(usable)
 }
 
-// permanent errors are the same for every hook.
-func permanent(err error) bool { return errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) }
+// permanent errors are the same for every hook: the kernel refuses the
+// operation itself. A program the verifier rejected carries the errno of the
+// load as well and says nothing about the other programs, so it is not.
+func permanent(err error) bool {
+	var ve *ebpf.VerifierError
+	if errors.As(err, &ve) {
+		return false
+	}
+	return errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
+}
 
 func open(cfg Config, groups [][]hook) (_ *Tracer, err error) {
 	spec, err := bpf.LoadKtrace()
@@ -274,6 +282,27 @@ func (t *Tracer) Lost() (int64, error) {
 		n += int64(s.RecursionMisses)
 	}
 	return n, nil
+}
+
+// Unparsed counts TCP packets the programs could not read: a fragment, a packet
+// behind IPv6 extension headers, or one whose header was out of reach. Such a
+// packet may have been the answer or the drop that is missing from the events,
+// so "not seen" proves nothing while this is above zero.
+func (t *Tracer) Unparsed() (int64, error) {
+	var per []uint64
+	if err := t.coll.Maps["npd_unparsed"].Lookup(uint32(0), &per); err != nil {
+		return 0, err
+	}
+	var n int64
+	for _, v := range per {
+		n += int64(v)
+	}
+	return n, nil
+}
+
+// Unfollow stops following a process: it changed its identity or is gone.
+func (t *Tracer) Unfollow(pid int) error {
+	return t.coll.Maps["npd_pids"].Delete(uint32(pid))
 }
 
 // Close detaches and unloads everything.

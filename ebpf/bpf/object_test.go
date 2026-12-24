@@ -13,6 +13,7 @@ var allowedHelpers = map[asm.BuiltinFunc]bool{
 	asm.FnMapLookupElem: true, asm.FnMapUpdateElem: true, asm.FnMapDeleteElem: true,
 	asm.FnProbeReadKernel: true, asm.FnKtimeGetNs: true,
 	asm.FnGetCurrentPidTgid: true, asm.FnGetCurrentUidGid: true, asm.FnGetCurrentComm: true,
+	asm.FnGetCurrentTask: true,
 	asm.FnRingbufReserve: true, asm.FnRingbufSubmit: true, asm.FnRingbufQuery: true,
 }
 

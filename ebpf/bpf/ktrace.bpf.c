@@ -22,6 +22,7 @@ struct ns_common { unsigned int inum; } CORE;
 struct net { struct ns_common ns; } CORE;
 typedef struct { struct net *net; } CORE possible_net_t;
 typedef struct { __s64 counter; } CORE atomic64_t;
+typedef struct { __u32 val; } CORE kuid_t;
 struct net_device { int ifindex; possible_net_t nd_net; } CORE;
 struct in6_addr { __u8 b[16]; };
 struct sock_common {
@@ -35,14 +36,27 @@ struct sock_common {
 	struct in6_addr skc_v6_rcv_saddr;
 	atomic64_t skc_cookie;
 } CORE;
-struct sock { struct sock_common __sk_common; __u16 sk_protocol; int sk_err; } CORE;
+struct sock {
+	struct sock_common __sk_common;
+	__u16 sk_protocol;
+	int sk_err;
+	kuid_t sk_uid;		// file system UID of the process that made the socket
+} CORE;
 struct tcp_sock { __u32 total_retrans; } CORE;
 struct sk_buff {
 	struct sock *sk;
 	struct net_device *dev;
+	__be16 protocol;
 	__u16 network_header;
 	unsigned char *head, *data;
 } CORE;
+struct cred {
+	kuid_t uid;
+	kuid_t suid;
+	kuid_t euid;
+	kuid_t fsuid;
+} CORE;
+struct task_struct { struct cred *cred; } CORE;
 
 enum event_kind { EV_STATE = 1, EV_DROP = 2, EV_TX = 3, EV_RX = 4 };
 enum { TCP_ESTABLISHED = 1, TCP_SYN_SENT = 2, TCP_SYN_RECV = 3, TCP_CLOSE = 7 };
@@ -81,6 +95,8 @@ struct conn {
 	__u64 id;
 	struct tuple wire;	// of the first SYN; family 0 until then
 	struct tuple sock;	// as the socket sees it, when NAT changed the packet
+	__u8 simopen;		// went through SYN_RECV: an active simultaneous open
+	__u8 pad[7];
 };
 
 struct {
@@ -94,6 +110,16 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } npd_lost SEC(".maps");
+
+// TCP packets these programs could not read. Such a packet may have been the
+// answer or the drop that is missing from the events, so "not seen" proves
+// nothing while this is above zero.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} npd_unparsed SEC(".maps");
 
 // Processes to follow, filled before anything is attached.
 struct {
@@ -131,6 +157,15 @@ static __always_inline void count_lost(void)
 {
 	__u32 k = 0;
 	__u64 *n = bpf_map_lookup_elem(&npd_lost, &k);
+
+	if (n)
+		(*n)++;
+}
+
+static __always_inline void count_unparsed(void)
+{
+	__u32 k = 0;
+	__u64 *n = bpf_map_lookup_elem(&npd_unparsed, &k);
 
 	if (n)
 		(*n)++;
@@ -174,11 +209,48 @@ static __always_inline void sock_addrs(struct sock *sk, struct event *e)
 	}
 }
 
+// own_process reports whether the calling process still has the credentials of
+// the user the helper works for. A program that execs a set-uid binary keeps
+// its real UID and changes the others; it must not be followed any more.
+static __always_inline bool own_process(__u32 uid)
+{
+	struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+	struct cred *c;
+
+	if (!t)
+		return false;
+	c = BPF_CORE_READ(t, cred);
+	if (!c)
+		return false;
+	return BPF_CORE_READ(c, uid.val) == uid && BPF_CORE_READ(c, euid.val) == uid &&
+	       BPF_CORE_READ(c, suid.val) == uid && BPF_CORE_READ(c, fsuid.val) == uid;
+}
+
+// forget_tuple removes the index entry of a tuple, unless another connection
+// has taken it over in the meantime.
+static __always_inline void forget_tuple(const struct tuple *t, __u64 id)
+{
+	__u64 *cur;
+
+	if (!t->family)
+		return;
+	cur = bpf_map_lookup_elem(&npd_tuples, t);
+	if (cur && *cur == id)
+		bpf_map_delete_elem(&npd_tuples, t);
+}
+
 // The kernel skips a program that interrupts itself on the same CPU, so the end
 // of a connection can be missed. A socket that starts a new life then still has
 // the old entry, which must not be mistaken for its own.
-static __always_inline void forget(__u64 key)
+static __always_inline void forget(struct sock *sk)
 {
+	__u64 key = (__u64)sk;
+	struct conn *c = bpf_map_lookup_elem(&npd_conns, &key);
+
+	if (c) {
+		forget_tuple(&c->wire, c->id);
+		forget_tuple(&c->sock, c->id);
+	}
 	bpf_map_delete_elem(&npd_conns, &key);
 }
 
@@ -187,15 +259,23 @@ static __always_inline void forget(__u64 key)
 static __always_inline int open_conn(struct sock *sk, int oldstate)
 {
 	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	__u32 uid = (__u32)bpf_get_current_uid_gid();	// the low half is the UID
 	__u64 key = (__u64)sk;
 	struct conn c = {};
+	struct conn *old;
 	struct event *e;
 
-	if (!bpf_map_lookup_elem(&npd_pids, &tgid) ||
-	    (!any_uid && (__u32)bpf_get_current_uid_gid() != only_uid) ||
-	    sk->sk_protocol != 6) {
-		forget(key);
+	if (!bpf_map_lookup_elem(&npd_pids, &tgid) || sk->sk_protocol != 6 ||
+	    (!any_uid && (uid != only_uid || !own_process(only_uid) ||
+			  BPF_CORE_READ(sk, sk_uid.val) != only_uid))) {
+		forget(sk);
 		return 0;
+	}
+	// The socket memory may be that of a connection whose end was missed.
+	old = bpf_map_lookup_elem(&npd_conns, &key);
+	if (old) {
+		forget_tuple(&old->wire, old->id);
+		forget_tuple(&old->sock, old->id);
 	}
 	c.id = __sync_fetch_and_add(&last_id, 1) + 1;
 	if (bpf_map_update_elem(&npd_conns, &key, &c, BPF_ANY)) {
@@ -225,8 +305,12 @@ int BPF_PROG(npd_state, struct sock *sk, int oldstate, int newstate)
 
 	if (newstate == TCP_SYN_SENT)
 		return open_conn(sk, oldstate);
-	if (newstate == TCP_SYN_RECV) { // an accepted connection, never followed
-		forget(key);
+	if (newstate == TCP_SYN_RECV) {
+		// An accepted connection is never followed and has no entry. A
+		// socket that has one is an active simultaneous open, which stays.
+		c = bpf_map_lookup_elem(&npd_conns, &key);
+		if (c)
+			c->simopen = 1;
 		return 0;
 	}
 	if (newstate != TCP_ESTABLISHED && newstate != TCP_CLOSE)
@@ -234,8 +318,9 @@ int BPF_PROG(npd_state, struct sock *sk, int oldstate, int newstate)
 	c = bpf_map_lookup_elem(&npd_conns, &key);
 	if (!c)
 		return 0;
-	if (newstate == TCP_ESTABLISHED && oldstate != TCP_SYN_SENT) {
-		forget(key);
+	if (newstate == TCP_ESTABLISHED && oldstate != TCP_SYN_SENT &&
+	    !(oldstate == TCP_SYN_RECV && c->simopen)) {
+		forget(sk);
 		return 0;
 	}
 	e = reserve(EV_STATE, c->id);
@@ -248,50 +333,82 @@ int BPF_PROG(npd_state, struct sock *sk, int oldstate, int newstate)
 		submit(e);
 	}
 	if (newstate == TCP_CLOSE) {
-		if (c->wire.family) {
-			struct tuple t = c->wire;
-
-			bpf_map_delete_elem(&npd_tuples, &t);
-			if (c->sock.family) {
-				t = c->sock;
-				bpf_map_delete_elem(&npd_tuples, &t);
-			}
-		}
+		forget_tuple(&c->wire, c->id);
+		forget_tuple(&c->sock, c->id);
 		bpf_map_delete_elem(&npd_conns, &key);
 	}
 	return 0;
 }
 
-static __always_inline bool parse_tcp(const unsigned char *l3, struct tuple *t, __u8 *flags)
+// What parse_tcp returns.
+enum { PARSE_OTHER = 0, PARSE_OK = 1, PARSE_UNSUPPORTED = 2 };
+
+static __always_inline bool extension_header(__u8 next)
 {
-	__u8 h[40], tcp[14];
+	switch (next) {
+	case 0:		// hop by hop
+	case 43:	// routing
+	case 44:	// fragment
+	case 51:	// authentication
+	case 60:	// destination options
+	case 135:	// mobility
+	case 139:	// host identity
+	case 140:	// shim6
+		return true;
+	}
+	return false;
+}
+
+// parse_tcp reads the addresses and the flags of a TCP packet. It returns
+// PARSE_UNSUPPORTED for a TCP packet whose header it cannot reach, so that the
+// caller can record that something was not seen.
+static __always_inline int parse_tcp(const unsigned char *l3, struct tuple *t, __u8 *flags)
+{
+	__u8 h[40], tcp[14], ext[8], next;
 	__u32 off;
+	int i;
 
 	if (bpf_probe_read_kernel(h, 20, l3))
-		return false;
+		return PARSE_OTHER;
 	if ((h[0] >> 4) == 4) {
-		if (h[9] != 6 || ((h[6] & 0x1f) | h[7]))
-			return false;
+		if (h[9] != 6 || (h[0] & 0xf) < 5)
+			return PARSE_OTHER;
+		if (((h[6] & 0x1f) << 8) | h[7])
+			return PARSE_UNSUPPORTED;	// not the first fragment
 		t->family = 4;
 		off = (h[0] & 0xf) * 4;
 		__builtin_memcpy(t->saddr, h + 12, 4);
 		__builtin_memcpy(t->daddr, h + 16, 4);
 	} else if ((h[0] >> 4) == 6) {
-		if (h[6] != 6 || bpf_probe_read_kernel(h, 40, l3))
-			return false;
+		if (bpf_probe_read_kernel(h, 40, l3))
+			return PARSE_OTHER;
 		t->family = 6;
 		off = 40;
+		next = h[6];
 		__builtin_memcpy(t->saddr, h + 8, 16);
 		__builtin_memcpy(t->daddr, h + 24, 16);
+		// Walk the extension headers, four at most.
+		for (i = 0; i < 4 && next != 6; i++) {
+			if (!extension_header(next))
+				return PARSE_OTHER;
+			if (bpf_probe_read_kernel(ext, sizeof(ext), l3 + off))
+				return PARSE_UNSUPPORTED;
+			off += next == 44 ? 8 : next == 51 ? ((__u32)ext[1] + 2) * 4 : ((__u32)ext[1] + 1) * 8;
+			if (off > 8192)
+				return PARSE_UNSUPPORTED;
+			next = ext[0];
+		}
+		if (next != 6)
+			return PARSE_UNSUPPORTED;
 	} else {
-		return false;
+		return PARSE_OTHER;
 	}
 	if (bpf_probe_read_kernel(tcp, sizeof(tcp), l3 + off))
-		return false;
+		return PARSE_UNSUPPORTED;
 	t->sport = (__u16)tcp[0] << 8 | tcp[1];
 	t->dport = (__u16)tcp[2] << 8 | tcp[3];
 	*flags = tcp[13];
-	return true;
+	return PARSE_OK;
 }
 
 static __always_inline __u64 *lookup_reply(const struct tuple *t)
@@ -322,6 +439,22 @@ static __always_inline void emit_packet(__u32 kind, __u64 conn, const struct tup
 	submit(e);
 }
 
+// index_tuple makes a tuple of an open connection recognisable. Two
+// connections can claim the same addresses on different devices or in
+// different routing domains; from then on no packet is attributed to either.
+static __always_inline void index_tuple(struct conn *c, const struct tuple *t)
+{
+	__u64 *cur = bpf_map_lookup_elem(&npd_tuples, t);
+
+	if (cur) {
+		if (*cur != c->id)
+			bpf_map_delete_elem(&npd_tuples, t);
+		return;
+	}
+	if (bpf_map_update_elem(&npd_tuples, t, &c->id, BPF_NOEXIST))
+		count_lost();
+}
+
 // remember_tuple makes the replies to a SYN recognisable, before and after a
 // possible address translation on the way back.
 static __always_inline void remember_tuple(struct conn *c, struct sock *sk, const struct tuple *wire)
@@ -331,8 +464,7 @@ static __always_inline void remember_tuple(struct conn *c, struct sock *sk, cons
 	if (c->wire.family)
 		return;
 	c->wire = *wire;
-	if (bpf_map_update_elem(&npd_tuples, wire, &c->id, BPF_ANY))
-		count_lost();
+	index_tuple(c, wire);
 	s.family = wire->family;
 	s.sport = sk->__sk_common.skc_num;
 	s.dport = bpf_ntohs(sk->__sk_common.skc_dport);
@@ -345,8 +477,7 @@ static __always_inline void remember_tuple(struct conn *c, struct sock *sk, cons
 	}
 	if (__builtin_memcmp(&s, wire, sizeof(s))) {
 		c->sock = s;
-		if (bpf_map_update_elem(&npd_tuples, &s, &c->id, BPF_ANY))
-			count_lost();
+		index_tuple(c, &s);
 	}
 }
 
@@ -359,13 +490,17 @@ int BPF_PROG(npd_xmit, struct sk_buff *skb, struct net_device *dev)
 	struct tuple t = {};
 	struct conn *c;
 	__u8 flags = 0;
+	int rc;
 
 	if (!sk)
 		return 0;
 	c = bpf_map_lookup_elem(&npd_conns, &key);
 	if (!c || dev->nd_net.net->ns.inum != own_netns)
 		return 0;
-	if (!parse_tcp(skb->head + skb->network_header, &t, &flags) || !(flags & (FLAG_SYN | FLAG_RST)))
+	rc = parse_tcp(skb->head + skb->network_header, &t, &flags);
+	if (rc == PARSE_UNSUPPORTED)
+		count_unparsed();
+	if (rc != PARSE_OK || !(flags & (FLAG_SYN | FLAG_RST)))
 		return 0;
 	if (flags & FLAG_SYN)
 		remember_tuple(c, sk, &t);
@@ -374,18 +509,31 @@ int BPF_PROG(npd_xmit, struct sk_buff *skb, struct net_device *dev)
 }
 
 // Runs for every packet received. The network header offset is not reset yet
-// at this tracepoint, but data already points at L3.
+// at this tracepoint, but data already points at L3; a VLAN tag that the
+// kernel has not removed yet is still in front of it.
 SEC("tp_btf/netif_receive_skb")
 int BPF_PROG(npd_receive, struct sk_buff *skb)
 {
 	struct net_device *dev = skb->dev;
+	const unsigned char *l3 = skb->data;
 	struct tuple t = {};
-	__u8 flags = 0;
+	__be16 proto = BPF_CORE_READ(skb, protocol);
+	__u8 flags = 0, tag[4];
 	__u64 *id;
+	int rc;
 
 	if (dev->nd_net.net->ns.inum != own_netns)
 		return 0;
-	if (!parse_tcp(skb->data, &t, &flags) || !(flags & (FLAG_SYN | FLAG_RST)))
+	if (proto == bpf_htons(0x8100) || proto == bpf_htons(0x88a8)) {
+		l3 += 4;
+		if (!bpf_probe_read_kernel(tag, sizeof(tag), l3) &&
+		    ((tag[0] == 0x81 && tag[1] == 0x00) || (tag[0] == 0x88 && tag[1] == 0xa8)))
+			l3 += 4;	// a second tag
+	}
+	rc = parse_tcp(l3, &t, &flags);
+	if (rc == PARSE_UNSUPPORTED)
+		count_unparsed();
+	if (rc != PARSE_OK || !(flags & (FLAG_SYN | FLAG_RST)))
 		return 0;
 	id = lookup_reply(&t);
 	if (id)
@@ -402,11 +550,15 @@ int BPF_PROG(npd_drop, struct sk_buff *skb, void *location, __u32 reason)
 	struct sock *sk;
 	__u8 flags = 0;
 	__u64 key, id;
+	int rc;
 
 	barrier_var(word); // keep the bounds check where the verifier sees it
 	if (word >= 4 || !(reason_mask[word] & (1ULL << (reason & 63))))
 		return 0;
-	if (!parse_tcp(BPF_CORE_READ(skb, head) + BPF_CORE_READ(skb, network_header), &t, &flags))
+	rc = parse_tcp(BPF_CORE_READ(skb, head) + BPF_CORE_READ(skb, network_header), &t, &flags);
+	if (rc == PARSE_UNSUPPORTED)
+		count_unparsed();
+	if (rc != PARSE_OK)
 		return 0;
 	dev = BPF_CORE_READ(skb, dev);
 	if (dev) {

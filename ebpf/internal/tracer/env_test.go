@@ -102,3 +102,32 @@ func TestClassify(t *testing.T) {
 		}
 	}
 }
+
+// The start time tells one instance of a process from the next one that gets
+// the same PID, and the credentials must still be the caller's.
+func TestStill(t *testing.T) {
+	const stat = "10 (a pro) S 1 10 10 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 4711 1000 100 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+	files := func(status string) map[string]string {
+		return map[string]string{"/proc/10/stat": stat, "/proc/10/status": status}
+	}
+	h := host(t, files("Uid:\t1000\t1000\t1000\t1000\n"))
+	start, ok := h.Start(10)
+	if !ok || start != 4711 {
+		t.Fatalf("start = %d, %v", start, ok)
+	}
+	if !h.Still(10, start, 1000) {
+		t.Error("the same instance with the same credentials")
+	}
+	if h.Still(10, start+1, 1000) {
+		t.Error("another instance must not pass")
+	}
+	if h.Still(11, start, 1000) {
+		t.Error("a process that is gone must not pass")
+	}
+	if host(t, files("Uid:\t1000\t0\t0\t0\n")).Still(10, start, 1000) {
+		t.Error("a process that execs a set-uid program must not pass")
+	}
+	if _, ok := host(t, map[string]string{"/proc/10/stat": "10 (a pro) S 1\n"}).Start(10); ok {
+		t.Error("a truncated stat has no start time")
+	}
+}

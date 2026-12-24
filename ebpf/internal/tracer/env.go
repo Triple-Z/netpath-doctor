@@ -81,6 +81,42 @@ func (h Host) Owned(pids []int, uid int) (own []int, foreign int) {
 	return own, foreign
 }
 
+// Start returns the start time of a process in clock ticks since boot, field 22
+// of /proc/<pid>/stat. It tells one instance from the next process that gets
+// the same PID.
+func (h Host) Start(pid int) (uint64, bool) {
+	b, err := os.ReadFile(h.path(fmt.Sprintf("/proc/%d/stat", pid)))
+	if err != nil {
+		return 0, false
+	}
+	// The command name may hold spaces and parentheses: the fields start
+	// after the last ')'.
+	i := strings.LastIndexByte(string(b), ')')
+	if i < 0 {
+		return 0, false
+	}
+	f := strings.Fields(string(b)[i+1:])
+	if len(f) < 20 { // state is field 3, so field 22 is the 20th after the name
+		return 0, false
+	}
+	n, err := strconv.ParseUint(f[19], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// Still reports whether a process is the instance that was checked when the
+// helper started and still has the credentials of uid.
+func (h Host) Still(pid int, start uint64, uid int) bool {
+	s, ok := h.Start(pid)
+	if !ok || s != start {
+		return false
+	}
+	own, _ := h.Owned([]int{pid}, uid)
+	return len(own) == 1
+}
+
 func statusField(status, name string) string {
 	for _, l := range strings.Split(status, "\n") {
 		if v, ok := strings.CutPrefix(l, name+":"); ok {
