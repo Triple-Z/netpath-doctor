@@ -32,6 +32,7 @@ import (
 	"github.com/google/nftables/expr"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
 	"github.com/Triple-Z/netpath-doctor/internal/model"
@@ -392,4 +393,70 @@ func sendFragment(t *testing.T, l *lab) error {
 		err = unix.Sendto(fd, p, 0, &unix.SockaddrInet4{Addr: a})
 	})
 	return err
+}
+
+// A reply that still carries its VLAN tag is read: at the receiving hook the
+// tag is in front of the IP header when the kernel has not removed it yet.
+func TestVLANReply(t *testing.T) {
+	l := newLab(t)
+	vlan := func(ns netns.NsHandle, parent, name, ip string) {
+		l.in(ns, func() {
+			p, err := netlink.LinkByName(parent)
+			must(t, err)
+			must(t, netlink.LinkAdd(&netlink.Vlan{
+				LinkAttrs: netlink.LinkAttrs{Name: name, ParentIndex: p.Attrs().Index},
+				VlanId:    100,
+			}))
+			k, err := netlink.LinkByName(name)
+			must(t, err)
+			must(t, netlink.LinkSetUp(k))
+			old, err := netlink.AddrList(p, netlink.FAMILY_V4)
+			must(t, err)
+			for _, a := range old {
+				must(t, netlink.AddrDel(p, &a))
+			}
+			ad, err := netlink.ParseAddr(ip + "/24")
+			must(t, err)
+			must(t, netlink.AddrAdd(k, ad))
+		})
+	}
+	vlan(l.a, "a1", "a1.100", clientIP)
+	vlan(l.b, "b1", "b1.100", serverIP)
+	var hw net.HardwareAddr
+	l.in(l.b, func() {
+		k, err := netlink.LinkByName("b1")
+		must(t, err)
+		hw = k.Attrs().HardwareAddr
+	})
+	l.in(l.a, func() {
+		k, err := netlink.LinkByName("a1.100")
+		must(t, err)
+		must(t, netlink.NeighSet(&netlink.Neigh{LinkIndex: k.Attrs().Index, State: netlink.NUD_PERMANENT,
+			IP: net.ParseIP(serverIP), HardwareAddr: hw}))
+	})
+	// Without the offload the tag stays in the packet.
+	if _, err := exec.LookPath("ethtool"); err == nil {
+		for _, dev := range []struct {
+			ns   netns.NsHandle
+			name string
+		}{{l.a, "a1"}, {l.b, "b1"}} {
+			l.in(dev.ns, func() {
+				if out, err := exec.Command("ethtool", "-K", dev.name, "rxvlan", "off", "txvlan", "off").CombinedOutput(); err != nil {
+					t.Logf("ethtool %s: %v %s", dev.name, err, out)
+				}
+			})
+		}
+	} else {
+		t.Log("no ethtool: the tag is taken off by the driver")
+	}
+	l.listen(l.b, serverIP, 7602)
+	r := probe(t, serverIP+":7602")
+	expect(t, r, nil)
+	f := flow(t, r)
+	if !f.ReplySeen || f.ReplyIface != "a1" || f.EgressIface != "a1.100" {
+		t.Errorf("%+v", f)
+	}
+	if r.KernelTrace.UnparsedPackets != 0 {
+		t.Errorf("%d packets could not be read", r.KernelTrace.UnparsedPackets)
+	}
 }
