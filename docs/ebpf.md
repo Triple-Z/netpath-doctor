@@ -116,9 +116,9 @@ reported two drop reasons, the released program all that indicate a drop.
 The released program was measured the same way, once per load with ten rounds:
 one CI run on GitHub runners with kernel 7.0, and one run on a local arm64
 virtual machine with 6.8. The amd64 loads ran on different CPU models, so a
-rerun differs by a few percent. No event was lost on the amd64 runner; on arm64
-the short-connection loads lost between 1 and 11 events per mode in the runs so
-far, at up to about 160,000 events per second.
+rerun differs by a few percent. The short-connection loads lost between none and
+a few dozen events per mode in the runs so far, mostly on arm64, at up to about
+160,000 events per second.
 
 | Load | Mode | amd64 runner | arm64 runner | arm64 local | CPU per unit (same order) |
 | --- | --- | --- | --- | --- | --- |
@@ -164,12 +164,12 @@ Whenever something is missing, the normal diagnosis runs unchanged and
 
 - TCP only: no QUIC / HTTP3, no DNS.
 - The kernel skips an eBPF program that interrupts itself on the same CPU. This
-  counts as a lost event. In the benchmark it happened once in roughly 30,000 to
-  650,000 short connections, and in the small virtual machines up to 76 times
-  during 255 connections in the runs so far, although all 205 connections of the
-  followed process were still recorded. The kernel does not say whose event was
-  skipped, so the conclusions of the kind "not seen" are switched off either
-  way.
+  counts as a lost event. How often it happens depends on what else the machine
+  is doing: in the benchmark it was between once in 6,000 and once in 650,000
+  short connections, and in the small virtual machines up to 76 times during 255
+  connections. In those runs all 205 connections of the followed process were
+  still recorded. The kernel does not say whose event was skipped, so the
+  conclusions of the kind "not seen" are switched off either way.
 - Outgoing connections only; processes started after `--watch` began are not
   covered, and connections opened earlier only appear in the socket list.
 - Packets dropped by a network driver before the kernel builds its packet
