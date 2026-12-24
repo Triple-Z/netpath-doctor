@@ -23,11 +23,45 @@ builds:
     ldflags:
       - -s -w -X github.com/Triple-Z/netpath-doctor/internal/cli.Version={{.Version}}
 
+  # The optional eBPF helper: a Go module of its own, Linux only.
+  - id: netpath-doctor-ebpf
+    dir: ebpf
+    main: ./cmd/netpath-doctor-ebpf
+    binary: netpath-doctor-ebpf
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
 archives:
   - id: default
+    ids:
+      - netpath-doctor
     formats:
       - tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+  # Never part of the main archive: it has dependencies and other licenses.
+  - id: ebpf
+    ids:
+      - netpath-doctor-ebpf
+    formats:
+      - tar.gz
+    name_template: "netpath-doctor-ebpf_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - src: ebpf/THIRD_PARTY_NOTICES
+        dst: THIRD_PARTY_NOTICES
+      - src: ebpf/bpf/LICENSE
+        dst: bpf/LICENSE
+      - src: ebpf/bpf/ktrace.bpf.c
+        dst: bpf/ktrace.bpf.c
 
 checksum:
   name_template: checksums.txt
