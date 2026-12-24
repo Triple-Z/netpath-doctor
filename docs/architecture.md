@@ -488,7 +488,15 @@ Details that are easy to get wrong:
 - The kernel reuses socket memory at once. The programs number the connections
   and forget the socket when it closes; the address never leaves the kernel.
 - Only sockets opened by the followed processes are entered in the table, and
-  packets are matched against it. Traffic of others is never reported.
+  packets are matched against it. Traffic of others is never reported. The four
+  UIDs of the process are checked again for every new connection, and a process
+  that is gone, whose PID was reused or whose credentials changed is dropped.
+- Two connections with the same addresses (different devices or routing domains)
+  stop being attributed; the first one to claim a tuple keeps it only until the
+  second appears.
+- Packets that cannot be read (a fragment that is not the first one, more than
+  four IPv6 extension headers) are counted. While that count is above zero,
+  absence proves nothing, exactly as after a lost event.
 - The numbers of the drop reasons change between kernels, so names are read from
   the BTF of the running one.
 - Waking the reader for every event cost up to 55% of the throughput of short
@@ -498,8 +506,9 @@ Details that are easy to get wrong:
   a transparent proxy may change.
 
 **Rules.** Evidence explains a probe and never overrules it.
-`ktrace.CanProveAbsence` decides whether "not seen" may be used: no event lost, a
-regular end, and every hook the claim depends on attached.
+`ktrace.CanProveAbsence` decides whether "not seen" may be used: no event lost,
+no unreadable packet, a regular end, and every hook the claim depends on
+attached.
 
 | Code | Condition | Severity |
 | --- | --- | --- |

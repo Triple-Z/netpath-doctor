@@ -47,8 +47,11 @@ sudo chmod 0750 /usr/local/bin/netpath-doctor-ebpf    # then run setcap again
 
 **Run everything with sudo.** `sudo` usually drops `HTTP_PROXY` and friends, and
 routing rules by user do not match any more, so you may be diagnosing a
-different path. As root, only a helper is started that belongs to root and that
-nobody else can write.
+different path. As root, only a helper is started that belongs to root, that
+nobody else can write and that lies in directories only root can change:
+`/usr/local` is group-writable on Debian and Ubuntu, so use a directory such as
+`/opt/netpath-doctor`. The checks are made on the opened file, and that same
+file is what runs.
 
 ## Use
 
@@ -63,7 +66,7 @@ to 60 seconds, including those that are too short-lived for a snapshot.
 | Finding | Meaning |
 | --- | --- |
 | `KTRACE_LOCAL_DROP` | this machine dropped the packet, with the kernel's reason (firewall rule, reverse path filter, traffic control, …) |
-| `KTRACE_SYN_NO_REPLY` | the SYN was handed to an interface and nothing came back: the problem is behind it |
+| `KTRACE_SYN_NO_REPLY` | the SYN was handed to an interface, and the hooks recorded neither an answer nor a local drop: the problem is behind it or in a path they do not cover |
 | `KTRACE_RST_RECEIVED` | the connection was refused, and on which interface the RST came in |
 | `KTRACE_TUN_HANDLED` | a program behind a TUN handles the connection. A proxy and an ordinary VPN look the same here |
 | `KTRACE_ROUTE_MISMATCH` | the SYN left through another interface than `ip route get` predicts |
@@ -87,7 +90,17 @@ observation was complete.
   run, usually well under a second and at most two timeouts. `--watch` uses the
   socket state hook only.
 - Only connections of netpath-doctor itself, or of the processes you named, are
-  reported. Packet contents and command lines are never read.
+  reported. Packet contents and command lines are never read. What is followed
+  is the process instance that was checked when the helper started: the kernel
+  checks its four UIDs again for every new connection, and nothing is reported
+  once the process is gone, its PID is reused or its credentials change (it
+  execs a set-uid program, for example).
+- TCP packets that cannot be read (a fragment that is not the first one, more
+  than four IPv6 extension headers) are counted in `unparsed_packets`; like lost
+  events they switch the "not seen" conclusions off. Software VLAN tags and up
+  to four IPv6 extension headers are read.
+- When two connections use the same addresses (on different devices or in
+  different routing domains), an answer is attributed to neither.
 - `--redact` covers all new fields.
 
 ## Overhead
@@ -176,6 +189,11 @@ Whenever something is missing, the normal diagnosis runs unchanged and
   covered, and connections opened earlier only appear in the socket list.
 - Packets dropped by a network driver before the kernel builds its packet
   structure (native XDP) are invisible.
+- The sending hook only proves that a packet was handed to the driver of a
+  device, not that it left the machine.
+- A fragment that is not the first one, and a TCP packet behind more than four
+  IPv6 extension headers, cannot be read: they are counted in
+  `unparsed_packets` and switch the "not seen" conclusions off.
 - The outer packets of a tunnel are a different connection and are not linked to
   the inner one.
 - The drop reasons `PKT_TOO_BIG` and `IP_OUTNOROUTES` lead to a conclusion but
