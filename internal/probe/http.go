@@ -40,7 +40,7 @@ func dialRaw(ctx context.Context, host string, port int, ip string, useTLS bool,
 		err  error
 	)
 	if proxy != "" {
-		conn, err = dialViaProxy(ctx, proxy, host, port, timeout, lang)
+		conn, err = dialViaProxy(ctx, proxy, host, port, timeout, lang, nil)
 	} else {
 		dialHost := host
 		if ip != "" {
@@ -258,7 +258,7 @@ func ProbeTLS(ctx context.Context, o TLSOptions) model.TLSResult {
 		dialHost = o.IP
 	}
 	if o.Proxy != "" {
-		conn, err = dialViaProxy(cctx, o.Proxy, o.Host, o.Port, timeout, o.Lang)
+		conn, err = dialViaProxy(cctx, o.Proxy, o.Host, o.Port, timeout, o.Lang, nil)
 	} else {
 		d := net.Dialer{Timeout: timeout}
 		conn, err = d.DialContext(cctx, "tcp", net.JoinHostPort(dialHost, strconv.Itoa(o.Port)))

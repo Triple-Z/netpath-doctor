@@ -10,7 +10,6 @@ package platform
 import (
 	"context"
 	"net"
-	"time"
 
 	"github.com/Triple-Z/netpath-doctor/internal/model"
 )
@@ -68,45 +67,4 @@ type RouteTableEntry struct {
 	Interface   string `json:"interface,omitempty"`
 	PrefixLen   int    `json:"prefix_len"`
 	CatchAll    bool   `json:"catch_all"`
-}
-
-// EBPFCollector is the v0.2 extension point.
-//
-// v0.1 ships the interface and a "not compiled in" stub on purpose: wiring
-// cilium/ebpf into the MVP would make the binary require a kernel-headers build
-// and would break `GOOS=linux go build ./...` on a machine without them. The
-// interface exists so that v0.2 can add socket-level attribution (which process
-// really owns a fake-IP connection, per-flow latency, retransmits) without
-// touching the collector contract or the renderers.
-type EBPFCollector interface {
-	// Available reports whether eBPF tracing can be used on this host.
-	Available() bool
-
-	// Attach starts tracing. Implementations must be no-ops when unavailable.
-	Attach(ctx context.Context) error
-
-	// Flows returns the flows observed for a PID.
-	Flows(ctx context.Context, pid int) ([]Flow, error)
-
-	// Close detaches every program.
-	Close() error
-}
-
-// Flow is a v0.2 eBPF observation.
-type Flow struct {
-	PID        int           `json:"pid"`
-	LocalAddr  string        `json:"local_addr"`
-	RemoteAddr string        `json:"remote_addr"`
-	Bytes      int64         `json:"bytes"`
-	RTT        time.Duration `json:"rtt"`
-	Retrans    int           `json:"retransmits"`
-}
-
-// ErrEBPFNotImplemented is returned by the v0.1 stub.
-var ErrEBPFNotImplemented = errEBPF{}
-
-type errEBPF struct{}
-
-func (errEBPF) Error() string {
-	return "eBPF collector is not implemented in v0.1 (planned for v0.2)"
 }
