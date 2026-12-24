@@ -16,6 +16,13 @@
 
 char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
+// The programs check that a socket is still a connection, which needs the
+// state and the back pointer to its file, and that a read which was overtaken
+// hands out nothing. The stub harness reads these to know which fields and
+// functions it may use.
+#define NPD_SOCKET_LIFECYCLE 1
+#define NPD_REVALIDATE 1
+
 // Only the kernel fields that are read, relocated through CO-RE.
 #define CORE __attribute__((preserve_access_index))
 struct ns_common { unsigned int inum; } CORE;
@@ -31,16 +38,19 @@ struct sock_common {
 	__be16 skc_dport;
 	__u16 skc_num;
 	unsigned short skc_family;
+	volatile unsigned char skc_state;
 	possible_net_t skc_net;
 	struct in6_addr skc_v6_daddr;
 	struct in6_addr skc_v6_rcv_saddr;
 	atomic64_t skc_cookie;
 } CORE;
+struct socket;
 struct sock {
 	struct sock_common __sk_common;
 	__u16 sk_protocol;
 	int sk_err;
 	kuid_t sk_uid;		// file system UID of the process that made the socket
+	struct socket *sk_socket;	// NULL once the socket is released
 } CORE;
 struct sk_buff {
 	struct sock *sk;
@@ -282,6 +292,24 @@ static __always_inline bool all_zero(const __u8 *a, int n)
 	return true;
 }
 
+// netns_of_sock and netns_of_dev read the network namespace of a socket and of
+// a device; a read that fails says nothing about it.
+static __always_inline bool netns_of_sock(struct sock *sk, __u32 *inum)
+{
+	struct net *net = 0;
+
+	return !bpf_core_read(&net, sizeof(net), &sk->__sk_common.skc_net.net) && net &&
+	       !bpf_core_read(inum, sizeof(*inum), &net->ns.inum);
+}
+
+static __always_inline bool netns_of_dev(struct net_device *dev, __u32 *inum)
+{
+	struct net *net = 0;
+
+	return !bpf_core_read(&net, sizeof(net), &dev->nd_net.net) && net &&
+	       !bpf_core_read(inum, sizeof(*inum), &net->ns.inum);
+}
+
 // same_socket reports whether sk is still the socket that was opened. The
 // kernel reuses socket memory for other connections, in this namespace and in
 // others; those have another cookie, another namespace, another owner or
@@ -291,7 +319,6 @@ static __always_inline bool same_socket(struct sock *sk, const struct conn *c)
 	__u8 daddr[16] = {}, saddr[16] = {};
 	__u64 cookie = 0;
 	__u32 family, netns = 0, uid = 0;
-	struct net *net = 0;
 	__u16 dport;
 
 	// The cookie is made in the state hook, where the socket is a typed
@@ -300,8 +327,7 @@ static __always_inline bool same_socket(struct sock *sk, const struct conn *c)
 	if (bpf_core_read(&cookie, sizeof(cookie), &sk->__sk_common.skc_cookie.counter) ||
 	    cookie != c->cookie)
 		return false;
-	if (bpf_core_read(&net, sizeof(net), &sk->__sk_common.skc_net.net) || !net ||
-	    bpf_core_read(&netns, sizeof(netns), &net->ns.inum) || netns != c->open_netns)
+	if (!netns_of_sock(sk, &netns) || netns != c->open_netns)
 		return false;
 	if (bpf_core_read(&uid, sizeof(uid), &sk->sk_uid.val) || uid != c->open_uid)
 		return false;
@@ -314,6 +340,23 @@ static __always_inline bool same_socket(struct sock *sk, const struct conn *c)
 	if (all_zero(c->open_saddr, sizeof(c->open_saddr)))
 		return true;
 	return local_of(sk, saddr) && !__builtin_memcmp(saddr, c->open_saddr, sizeof(saddr));
+}
+
+// attributable reports whether a socket can still be attributed to. A socket
+// that was closed keeps its identity fields, and its object can outlive the
+// connection: the kernel detaches it from the hash tables first and updates the
+// state afterwards, and releases it only later. A read that succeeds proves
+// that the memory is readable, not that the connection is still there.
+static __always_inline bool attributable(struct sock *sk)
+{
+	__u8 state = 0;
+	struct socket *sock = 0;
+
+	if (bpf_core_read(&state, sizeof(state), &sk->__sk_common.skc_state) || state == TCP_CLOSE)
+		return false;
+	if (bpf_core_read(&sock, sizeof(sock), &sk->sk_socket) || !sock)
+		return false;	// released: detached from its file
+	return true;
 }
 
 // forget_tuple removes the index entry of a tuple, unless another connection
@@ -416,8 +459,9 @@ static __always_inline int open_conn(struct sock *sk, int oldstate)
 	}
 	c.id = __sync_fetch_and_add(&last_id, 1) + 1;
 	c.cookie = bpf_get_socket_cookie(sk);
-	c.open_netns = BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
-	c.open_uid = BPF_CORE_READ(sk, sk_uid.val);
+	if (!netns_of_sock(sk, &c.open_netns) ||
+	    bpf_core_read(&c.open_uid, sizeof(c.open_uid), &sk->sk_uid.val))
+		return 0;	// nothing to bind the connection to
 	if (!peer_of(sk, &c.open_family, &c.open_dport, c.open_daddr) ||
 	    !local_of(sk, c.open_saddr))
 		return 0;	// nothing to bind the connection to
@@ -615,21 +659,37 @@ static __always_inline struct index *lookup_reply(const struct tuple *t, struct 
 
 // index_conn is the connection an index entry stands for, if it still stands
 // for one. Both tables can keep an entry of a connection whose end was missed,
-// so the socket the entry was made for is checked as well: when its memory
-// serves another connection, or is gone, the entry is dropped and nothing is
-// attributed to it.
+// so the socket the entry was made for is checked as well: it must still be
+// the socket that was opened, and it must still be a connection. Otherwise the
+// entry is dropped and nothing is attributed to it.
 static __always_inline struct conn *index_conn(const struct tuple *key, const struct index *ix)
 {
 	__u64 sk = ix->sk;
 	struct conn *c;
+	struct index *cur;
 
 	if (!ix->id)
 		return 0;	// two connections claim these addresses
 	c = bpf_map_lookup_elem(&npd_conns, &sk);
-	if (c && c->id == ix->id && same_socket((struct sock *)sk, c))
+	if (c && c->id == ix->id && same_socket((struct sock *)sk, c) && attributable((struct sock *)sk))
 		return c;
-	bpf_map_delete_elem(&npd_tuples, key);
+	// The entry that was read can be an old one by now, because an update
+	// replaces it: what another CPU wrote in the meantime, the marker of an
+	// ambiguity or the entry of a new owner, must survive this read.
+	cur = bpf_map_lookup_elem(&npd_tuples, key);
+	if (cur && cur->id == ix->id && cur->sk == ix->sk)
+		bpf_map_delete_elem(&npd_tuples, key);
 	return 0;
+}
+
+// still_ours reports whether the index entry names this connection right now.
+// An entry can turn ambiguous between the lookup that found it and the moment
+// the evidence is handed out, so it is read again before that.
+static __always_inline bool still_ours(const struct tuple *key, __u64 id)
+{
+	struct index *ix = bpf_map_lookup_elem(&npd_tuples, key);
+
+	return ix && ix->id == id;
 }
 
 static __always_inline void emit_packet(__u32 kind, __u64 conn, const struct tuple *t,
@@ -659,10 +719,12 @@ static __always_inline void mark_ambiguous(const struct tuple *t, __u64 other, _
 {
 	struct index none = { .id = 0, .sk = 0 };
 
+	// The marker goes in first: from here on nobody who looks the addresses
+	// up finds an owner. The notifications follow.
+	bpf_map_update_elem(&npd_tuples, t, &none, BPF_ANY);
 	if (other && other != mine)
 		emit_ambiguous(other);
 	emit_ambiguous(mine);
-	bpf_map_update_elem(&npd_tuples, t, &none, BPF_ANY);
 }
 
 static __always_inline void index_tuple(struct conn *c, struct sock *sk, const struct tuple *t)
@@ -740,6 +802,8 @@ int BPF_PROG(npd_xmit, struct sk_buff *skb, struct net_device *dev)
 		forget(sk);
 		return 0;
 	}
+	if (!attributable(sk))
+		return 0;	// the connection is over
 	if (flags & FLAG_SYN)
 		remember_tuple(c, sk, &t);
 	emit_packet(EV_TX, c->id, &t, flags, dev->ifindex, 0, false);
@@ -782,7 +846,7 @@ int BPF_PROG(npd_receive, struct sk_buff *skb)
 	if (!ix)
 		return 0;
 	c = index_conn(&key, ix);
-	if (c)
+	if (c && still_ours(&key, c->id))
 		emit_packet(EV_RX, c->id, &t, flags, dev->ifindex, 0, true);
 	return 0;
 }
@@ -811,7 +875,9 @@ int BPF_PROG(npd_drop, struct sk_buff *skb, void *location, __u32 reason)
 		return 0;
 	dev = BPF_CORE_READ(skb, dev);
 	if (dev) {
-		if (BPF_CORE_READ(dev, nd_net.net, ns.inum) != own_netns)
+		__u32 inum = 0;
+
+		if (!netns_of_dev(dev, &inum) || inum != own_netns)
 			return 0;
 		ifindex = BPF_CORE_READ(dev, ifindex);
 	}
@@ -822,9 +888,13 @@ int BPF_PROG(npd_drop, struct sk_buff *skb, void *location, __u32 reason)
 		c = bpf_map_lookup_elem(&npd_conns, &key);
 		if (c) {
 			if (!same_socket(sk, c)) {
-				forget(sk);
+				forget(sk);	// the memory serves another connection
 				return 0;
 			}
+			// The end of the connection is reported by the state hook; a
+			// packet of a connection that is over is not attributed.
+			if (!attributable(sk))
+				return 0;
 			// Arriving packets can already carry their socket.
 			emit_packet(EV_DROP, c->id, &t, flags, ifindex, reason,
 				    t.dport == BPF_CORE_READ(sk, __sk_common.skc_num) &&
@@ -841,7 +911,7 @@ int BPF_PROG(npd_drop, struct sk_buff *skb, void *location, __u32 reason)
 		key = t;
 	}
 	c = index_conn(&key, ix);
-	if (c)
+	if (c && still_ours(&key, c->id))
 		emit_packet(EV_DROP, c->id, &t, flags, ifindex, reason, ingress);
 	return 0;
 }

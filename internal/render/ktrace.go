@@ -92,26 +92,29 @@ func flowItem(kt *model.KernelTrace, f model.KernelFlow, lang i18n.Lang) Item {
 	}
 	var facts []string
 	add := func(id i18n.MsgID, vars i18n.Vars) { facts = append(facts, i18n.T(lang, id, vars)) }
-	switch {
-	case f.SynSent > 0:
-		add(i18n.MsgKtraceSYN, i18n.Vars{"n": f.SynSent, "iface": f.EgressIface})
-	case f.Scope == ktrace.ModeProbe && !f.Ambiguous && ktrace.CanProveAbsence(kt, ktrace.FeatureDevicePath):
-		add(i18n.MsgKtraceNoSYN, nil)
-	}
 	if f.Ambiguous {
+		// What was recorded may belong to the connection that claims the same
+		// addresses, so none of it is shown as a fact.
 		add(i18n.MsgKtraceAmbiguous, nil)
-	}
-	switch {
-	case f.Reset == ktrace.ResetReceived:
-		add(i18n.MsgKtraceRST, i18n.Vars{"iface": replyIface(lang, f)})
-	case f.ReplySeen:
-		add(i18n.MsgKtraceReply, i18n.Vars{"iface": replyIface(lang, f)})
-	}
-	if f.Retransmits > 0 {
-		add(i18n.MsgKtraceRetrans, i18n.Vars{"n": f.Retransmits})
-	}
-	for _, d := range f.Drops {
-		add(i18n.MsgKtraceDrop, i18n.Vars{"n": d.Count, "reason": d.Reason})
+	} else {
+		switch {
+		case f.SynSent > 0:
+			add(i18n.MsgKtraceSYN, i18n.Vars{"n": f.SynSent, "iface": f.EgressIface})
+		case f.Scope == ktrace.ModeProbe && ktrace.CanProveAbsence(kt, ktrace.FeatureDevicePath):
+			add(i18n.MsgKtraceNoSYN, nil)
+		}
+		switch {
+		case f.Reset == ktrace.ResetReceived:
+			add(i18n.MsgKtraceRST, i18n.Vars{"iface": replyIface(lang, f)})
+		case f.ReplySeen:
+			add(i18n.MsgKtraceReply, i18n.Vars{"iface": replyIface(lang, f)})
+		}
+		if f.Retransmits > 0 {
+			add(i18n.MsgKtraceRetrans, i18n.Vars{"n": f.Retransmits})
+		}
+		for _, d := range f.Drops {
+			add(i18n.MsgKtraceDrop, i18n.Vars{"n": d.Count, "reason": d.Reason})
+		}
 	}
 	if !f.SameNetNS {
 		add(i18n.MsgKtraceOtherNetNS, nil)

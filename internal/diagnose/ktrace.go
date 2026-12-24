@@ -60,6 +60,11 @@ func ktraceRules(r *model.Report, in Input) []model.Finding {
 		if f.Scope != ktrace.ModeProbe {
 			continue
 		}
+		// Two connections claim these addresses: what was recorded for this
+		// one may belong to the other, so nothing is concluded from it.
+		if f.Ambiguous {
+			continue
+		}
 		up := ktrace.Established(f)
 		// Without a direct way out a failing direct probe is expected, and one
 		// address of several may fail while the probe succeeds.
@@ -154,7 +159,7 @@ func tunEvidence(r *model.Report, mode string) *model.KernelFlow {
 		return nil
 	}
 	for i, f := range r.KernelTrace.Flows {
-		if f.Mode == mode && tunHandled(r, f) {
+		if f.Mode == mode && !f.Ambiguous && tunHandled(r, f) {
 			return &r.KernelTrace.Flows[i]
 		}
 	}
