@@ -17,9 +17,9 @@ hijacked, conflicted, or swallowed.
 
 ![netpath-doctor github.com:22 — a fake-IP TUN swallowing SSH](docs/assets/demo-topology.svg)
 
-<sub>Output abridged. The run takes about 8 s, almost all of it waiting for an
-SSH banner that never arrives. Re-record it with
-[`docs/assets/demo.tape`](docs/assets/demo.tape).</sub>
+<sub>Output abridged. TCP connects here, but the SSH server's banner never comes
+back; the tool waits for the timeout, then concludes the traffic was intercepted
+by the local TUN — which is why the whole run takes about 8 seconds.</sub>
 
 ## Why
 

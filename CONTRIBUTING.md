@@ -44,6 +44,25 @@ make vet && make test && make build-all
 
 提交信息建议使用 Conventional Commits（如 `feat:`、`fix:`、`docs:`、`ci:`），并确保 `git status` 中不包含 `bin/`、`dist/` 等构建产物。CI 会在 `ubuntu-latest` 与 `macos-latest` 上执行 `go vet ./...`、`go test -race ./...` 与静态交叉编译校验。
 
+## 重新录制终端演示
+
+`docs/assets/demo.tape` 是 [Charm VHS](https://github.com/charmbracelet/vhs) 脚本，
+用来录制终端演示。装好 VHS 后在仓库根目录执行：
+
+```sh
+brew install vhs                   # macOS；其它安装方式见 VHS 文档
+vhs docs/assets/demo.tape          # 按脚本里的 Output 写入 docs/assets/demo.gif
+```
+
+脚本的 `Output` 指令指向 `docs/assets/demo.gif`，所以录制产物就是这个文件。
+README 里引用的 `docs/assets/demo-topology.svg` 是手工维护的矢量图，不由该脚本生成；
+输出格式变化时请重新录制，并按需手工更新该 SVG。
+
+录制结果取决于本机环境：要复现「fake-IP TUN 吞掉 SSH」的画面，需要 Clash/Mihomo
+（或 Surge）的 fake-IP TUN 处于开启状态，且没有针对 `github.com:22` 的 `DIRECT` 规则。
+输出语言跟随 `--lang` / `NETPATH_LANG` / `LANG`，录制英文版可先
+`export NETPATH_LANG=en`。
+
 ## 许可证注意事项
 
 - 本仓库用户态 Go 代码采用 **MITNC**（MIT + NO CLAUDE License，`MITNC-1.0`，见根目录 `LICENSE`）。提交贡献即表示你同意以相同许可证发布你的改动，并保留许可证中的通知与排除条款。

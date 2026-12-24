@@ -15,8 +15,7 @@ NetPath-Doctor 把整条链路画出来——进程 → 环境变量代理 → �
 
 ![netpath-doctor github.com:22 —— fake-IP TUN 吞掉 SSH](docs/assets/demo-topology.svg)
 
-<sub>输出已裁剪。这一次运行耗时约 8 秒，绝大部分时间都在等一个永远不会到来的
-SSH banner。可用 [`docs/assets/demo.tape`](docs/assets/demo.tape) 重新录制。</sub>
+<sub>输出有删减。这里 TCP 能连上，但 SSH 服务器的欢迎信息一直没有返回，工具等待超时后判定流量被本机 TUN 拦截，因此整个过程约 8 秒。</sub>
 
 ## 为什么需要它
 
