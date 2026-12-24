@@ -393,6 +393,54 @@ type ProcessInfo struct {
 	Err       string   `json:"error,omitempty"`
 }
 
+// KernelTrace is what the optional eBPF helper saw (--ebpf, Linux only).
+type KernelTrace struct {
+	Status     string `json:"status"` // ok | partial | unavailable
+	ReasonCode string `json:"reason_code"`
+	Err        string `json:"error"`
+	// Features lists what was observed: tcp_state, retransmit, reset,
+	// drop_reason, device_path.
+	Features []string `json:"features,omitempty"`
+	// LostEvents above 0 means "not seen" proves nothing.
+	LostEvents int64        `json:"lost_events"`
+	WindowMs   float64      `json:"window_ms"`
+	Flows      []KernelFlow `json:"flows,omitempty"`
+}
+
+// KernelFlow is one TCP connection as the kernel saw it.
+type KernelFlow struct {
+	ID    int    `json:"id"`             // serial number inside this report
+	Scope string `json:"scope"`          // probe | watch
+	Mode  string `json:"mode,omitempty"` // direct | proxy, probes only
+	PID   int    `json:"pid,omitempty"`
+	// Command is the kernel's short task name, never a command line.
+	Command string `json:"command,omitempty"`
+	// RequestedAddr is what the probe dialled, RemoteAddr what the socket was
+	// connected to and WireAddr the destination of the SYN when that differs.
+	RequestedAddr string  `json:"requested_addr,omitempty"`
+	LocalAddr     string  `json:"local_addr,omitempty"`
+	RemoteAddr    string  `json:"remote_addr,omitempty"`
+	WireAddr      string  `json:"wire_addr,omitempty"`
+	Outcome       string  `json:"outcome"`
+	DurationMs    float64 `json:"duration_ms"`
+	SynSent       int     `json:"syn_sent"`
+	Retransmits   int     `json:"retransmits"`
+	EgressIface   string  `json:"egress_iface"`
+	ReplyIface    string  `json:"reply_iface"`
+	Reset         string  `json:"reset"` // received | sent
+	SameNetNS     bool    `json:"same_netns"`
+
+	Drops []KernelDrop `json:"drops,omitempty"`
+}
+
+// KernelDrop counts the packets of a connection this machine dropped.
+type KernelDrop struct {
+	Reason    string `json:"reason"` // the kernel's own name
+	Iface     string `json:"iface"`  // empty when the packet had no device yet
+	Direction string `json:"direction"`
+	Count     int    `json:"count"`
+}
+
 // Report is the whole diagnosis.
 type Report struct {
 	Tool        string    `json:"tool"`
@@ -416,7 +464,9 @@ type Report struct {
 	Probes     ProbeResults `json:"probes"`
 	IPRules    []IPRule     `json:"ip_rules,omitempty"`
 	Process    *ProcessInfo `json:"process,omitempty"`
-	Findings   []Finding    `json:"findings,omitempty"`
-	Verdict    string       `json:"verdict,omitempty"`
-	DurationMs float64      `json:"duration_ms"`
+	// KernelTrace is only present when --ebpf was given.
+	KernelTrace *KernelTrace `json:"kernel_trace,omitempty"`
+	Findings    []Finding    `json:"findings,omitempty"`
+	Verdict     string       `json:"verdict,omitempty"`
+	DurationMs  float64      `json:"duration_ms"`
 }

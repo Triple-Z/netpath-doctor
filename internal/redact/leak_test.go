@@ -32,6 +32,9 @@ var machineFields = map[string]bool{
 	"HTTPResult.Label": true, "HTTPResult.Mode": true, "HTTPResult.Proto": true,
 	"Attribution.Kind": true, "Attribution.Confidence": true, "Attribution.Evidence": true,
 	"TCPResult.RTTScope": true,
+	"KernelTrace.Status": true, "KernelTrace.ReasonCode": true, "KernelTrace.Features": true,
+	"KernelFlow.Scope": true, "KernelFlow.Mode": true, "KernelFlow.Outcome": true,
+	"KernelFlow.Reset": true, "KernelDrop.Direction": true,
 }
 
 type leaf struct {
