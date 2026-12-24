@@ -74,6 +74,7 @@ var enCatalog = map[MsgID]string{
 	MsgAttrBasisNoInfer:  "ownership cannot be inferred from the address / name",
 	MsgAttrBasisIface:    "interface {name} kind={kind}",
 	MsgAttrBasisFakeIP:   "address/gateway falls inside a fake-ip range",
+	MsgAttrBasisFDInfo:   "{source} reports iff: {name}, held by pid {pid} ({comm})",
 	MsgAttrBasisSvcTails: "system network services include Tailscale",
 	MsgAttrBasisSvcOther: "system network services include {service}",
 	MsgAttrBasisSep:      "; ",
@@ -152,6 +153,8 @@ var enCatalog = map[MsgID]string{
 	MsgTCPFail:        "{label} failed",
 	MsgTCPOK:          "{label}  OK",
 	MsgTCPLocalAgent:  "the peer is a fake-IP: the handshake was answered by the local TUN/proxy, the real remote is still unverified",
+	MsgTCPRTTTarget:   "kernel TCP_INFO: rtt {rtt}ms, retransmits {retrans} (this socket to the address dialled)",
+	MsgTCPRTTProxy:    "kernel TCP_INFO: rtt {rtt}ms, retransmits {retrans} (this socket to the proxy hop, not to the target)",
 
 	MsgBannerNotApply: "port not applicable (the server does not speak first, or TLS is already in use)",
 	MsgBannerReceived: "received {bytes} bytes",

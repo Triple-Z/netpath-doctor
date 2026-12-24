@@ -56,11 +56,17 @@ Tailscale、Clash/Mihomo 的 fake-IP TUN、会 MITM TLS 的企业 VPN、shell �
   网卡分类。再结合进程列表与 macOS 网络服务名，给出出口网卡背后的守护进程
   ——Clash/Mihomo、Surge、sing-box、Tailscale、WireGuard、OpenVPN、AnyConnect、
   GlobalProtect、FortiClient、Zscaler、Netskope、WARP、ZeroTier、Shadowrocket、
-  Xray/V2Ray、mitmproxy/Charles/Fiddler/Proxyman——并附置信度与判断依据。
+  Xray/V2Ray、mitmproxy/Charles/Fiddler/Proxyman——并附置信度与判断依据。在
+  Linux 上，只要内核能回答，归属就不是猜的：`/proc/<pid>/fdinfo` 会写出该描述符
+  绑定到哪张网卡，报告据此给出 `high` 置信度并写明读的是哪个文件；读不到（别的
+  用户的进程、受限策略）时沿用原有启发式，不报错。
 - **分层协议探针。** TCP（直连 **与** 经环境变量代理两条真实链路，支持 HTTP
   `CONNECT` Basic 认证与 SOCKS5 RFC 1929 用户名/密码）→ TLS（证书链、Issuer、
   MITM 特征串）→ HTTP/1.1 与 HTTP/2 → WebSocket RFC 6455 升级 → SSE 保活。
-  `401`/`403` 会被判为「链路通、缺鉴权」，而不是网络故障。
+  `401`/`403` 会被判为「链路通、缺鉴权」，而不是网络故障。在 Linux 上，TCP 探针
+  还会在关闭套接字前读取内核 `TCP_INFO`，输出 `rtt_ms` 与 `retransmits`；经环境
+  变量代理的那条链路会明确标注为「到代理这一跳」，绝不会被说成到目标的 RTT；拿不到
+  的平台则省略这两个字段，而不是输出一个误导性的 0。
 - **TUN 吞端口的经典判定。** 对服务端先发言的端口（SSH、FTP、SMTP、IMAP、MySQL、
   PostgreSQL、Redis、MongoDB……）在握手后读取首包。TCP 成功但应用层沉默即
   `L7_SWALLOWED`；此外还会主动给出 `PORT_NONHTTP_ON_TUN` 预警，不必等超时。
@@ -175,11 +181,14 @@ netpath-doctor --json --redact api.openai.com      # 同上，喂给 Agent
 | 平台 | 采集层 | 应用层探针 |
 | --- | --- | --- |
 | macOS | 完整：`scutil`、`route`、`ifconfig`、`netstat`、`lsof`、`dscacheutil`、`networksetup`、`ps` | 完整 |
-| Linux | 路由与网卡：`ip route`、`ip rule`、`resolvectl`、sysfs、`ss`、`/proc`、`ps` | 完整 |
+| Linux | 路由与网卡：`ip route`、`ip rule`、`resolvectl`、sysfs、`ss`、`/proc`、`ps`；TUN 归属读 `/proc/<pid>/fdinfo`；内核 `TCP_INFO` 的 RTT 与重传 | 完整 |
 | 其它 | 返回明确的 unsupported 错误 | 完整 |
 
 在不受支持的平台上，OS 采集会给出明确错误，而 DNS / TCP / TLS / HTTP / WebSocket /
 SSE 探针照常工作，仍然能拿到应用层结论。
+
+macOS 没有可通过标准库读取的每套接字 RTT，因此该平台上 `rtt_ms` 与 `retransmits`
+直接省略，而不是猜一个值。
 
 ## 文档
 
@@ -189,8 +198,10 @@ SSE 探针照常工作，仍然能拿到应用层结论。
 
 ## Roadmap
 
-- **v0.2 —— Linux eBPF socket 归因。** 哪个进程真的持有某条 fake-IP 连接，以及每条
-  流的 RTT 与重传。接口已在 `internal/platform` 预留。
+- **v0.2 —— Linux eBPF socket 归因。** 哪个进程真的持有某条 fake-IP 连接，以及
+  **已经消失的**连接的每条流 RTT 与重传。eBPF **不**需要的那两件事已在 v0.1.2 落地：
+  TUN 归属读 `/proc/<pid>/fdinfo`，仍然存活连接的 RTT 与重传读 `TCP_INFO`。
+  接口已在 `internal/platform` 预留。
 - **`--preset ai`。** 一条命令跑完整个 AI 工具链矩阵（Anthropic、OpenAI、GitHub、
   npm、PyPI、MCP 端点），输出单张通过/失败表。
 - **Windows TUN 采集器。** 基于 WFP 的网卡与路由采集，让同一份报告在 Windows 上

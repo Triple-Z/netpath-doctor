@@ -30,7 +30,8 @@ var machineFields = map[string]bool{
 	"TCPResult.Mode": true, "TCPResult.ProxyKind": true,
 	"TLSResult.Version": true, "TLSResult.CipherSuite": true, "TLSResult.ALPN": true,
 	"HTTPResult.Label": true, "HTTPResult.Mode": true, "HTTPResult.Proto": true,
-	"Attribution.Kind": true, "Attribution.Confidence": true,
+	"Attribution.Kind": true, "Attribution.Confidence": true, "Attribution.Evidence": true,
+	"TCPResult.RTTScope": true,
 }
 
 type leaf struct {

@@ -66,12 +66,20 @@ NetPath-Doctor measures each layer instead and tells you which one to change.
   the egress interface — Clash/Mihomo, Surge, sing-box, Tailscale, WireGuard,
   OpenVPN, AnyConnect, GlobalProtect, FortiClient, Zscaler, Netskope, WARP,
   ZeroTier, Shadowrocket, Xray/V2Ray, mitmproxy/Charles/Fiddler/Proxyman — with
-  a confidence level and the evidence it used.
+  a confidence level and the evidence it used. On Linux the owner is not a
+  guess when the kernel can be asked: `/proc/<pid>/fdinfo` names the interface a
+  TUN descriptor is bound to, so the report says `high` confidence and quotes
+  the file it read. When that file cannot be read (another user's process, a
+  restrictive policy) the heuristic is used unchanged and nothing fails.
 - **Layered protocol probes.** TCP (direct *and* through the environment
   proxy, with HTTP `CONNECT` Basic auth and SOCKS5 RFC 1929 user/password) →
   TLS (chain, issuer, MITM fingerprinting) → HTTP/1.1 and HTTP/2 → WebSocket
   RFC 6455 upgrade → SSE keep-alive. `401`/`403` is reported as "path is fine,
-  you lack credentials" instead of a network fault.
+  you lack credentials" instead of a network fault. On Linux the TCP probe also
+  reads the kernel's `TCP_INFO` before it closes the socket and reports
+  `rtt_ms` and `retransmits`; a probe that went through the environment proxy is
+  labelled as the hop to the proxy, never as the RTT to the target, and a
+  platform that cannot answer omits both fields instead of printing a zero.
 - **The classic TUN-swallow verdict.** On server-speaks-first ports (SSH, FTP,
   SMTP, IMAP, MySQL, PostgreSQL, Redis, MongoDB, …) it reads the banner after
   the handshake. TCP up, application layer silent → `L7_SWALLOWED`, with a
@@ -197,12 +205,15 @@ organisation names stay readable, so skim the report before you post it.
 | Platform | Collection | Application-layer probes |
 | --- | --- | --- |
 | macOS | Full: `scutil`, `route`, `ifconfig`, `netstat`, `lsof`, `dscacheutil`, `networksetup`, `ps` | Full |
-| Linux | Routing and interfaces: `ip route`, `ip rule`, `resolvectl`, sysfs, `ss`, `/proc`, `ps` | Full |
+| Linux | Routing and interfaces: `ip route`, `ip rule`, `resolvectl`, sysfs, `ss`, `/proc`, `ps`; TUN ownership from `/proc/<pid>/fdinfo`; kernel `TCP_INFO` RTT and retransmits | Full |
 | Anything else | Explicit "unsupported" errors | Full |
 
 On an unsupported platform the OS collection returns clear errors and the DNS,
 TCP, TLS, HTTP, WebSocket and SSE probes still run, so you still get an
 application-layer verdict.
+
+macOS exposes no per-socket RTT through a standard-library call, so `rtt_ms`
+and `retransmits` are simply absent there rather than guessed.
 
 ## Documentation
 
@@ -213,8 +224,11 @@ application-layer verdict.
 ## Roadmap
 
 - **v0.2 — Linux eBPF socket attribution.** Which process really holds a given
-  fake-IP connection, plus per-flow RTT and retransmits. The interface is
-  already reserved in `internal/platform`.
+  fake-IP connection, plus per-flow RTT and retransmits for connections that are
+  already gone. The two things eBPF is *not* needed for shipped in v0.1.2:
+  `/proc/<pid>/fdinfo` for TUN ownership and `TCP_INFO` for the RTT and
+  retransmissions of a connection that is still open. The interface is already
+  reserved in `internal/platform`.
 - **`--preset ai`.** One command that runs the whole AI toolchain matrix
   (Anthropic, OpenAI, GitHub, npm, PyPI, MCP endpoints) and prints a single
   pass/fail table.

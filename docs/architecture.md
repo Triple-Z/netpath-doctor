@@ -102,14 +102,18 @@ internal/
     collector_other.go      //go:build !darwin && !linux
     ebpf_linux.go           //go:build linux   (v0.2 stub)
     ebpf_other.go           //go:build !linux
+    tunholder.go            TUNHolder: kernel evidence that a process owns a TUN device
+    tunholder_linux.go      //go:build linux   /proc/<pid>/fdinfo scan
   parse/
     netparse/               IP classification (fake-ip/CGNAT/…), proxy env, ps, lsof, route semantics
     darwinparse/            scutil --dns / scutil --proxy / route -n get / ifconfig / netstat -rn / dscacheutil
-    linuxparse/             ip route get (JSON + text) / ip rule / resolv.conf / resolvectl / sysfs / ss
+    linuxparse/             ip route get (JSON + text) / ip rule / resolv.conf / resolvectl / sysfs / ss / /proc fdinfo
   probe/
     dnsmsg.go               hand-rolled DNS message codec (avoids a third-party dependency)
     dns.go                  system / raw UDP / DoH three-way resolution + hijack detection
     tcp.go                  TCP handshake, HTTP CONNECT / SOCKS5 proxy dialling, banner, WebSocket, SSE
+    tcpinfo_linux.go        //go:build linux   TCP_INFO (RTT + retransmissions) read before close
+    tcpinfo_other.go        //go:build !linux  no-op, so the fields are omitted rather than faked
     http.go                 TLS handshake + MITM detection, HTTP/1.1 & HTTP/2
   redact/redact.go          two-layer redaction: always-on credential scrubbing + --redact pseudonymisation (§10)
   i18n/                     zero-dependency en/zh catalogue, --lang / NETPATH_LANG / LANG resolution (§4.1)
@@ -242,10 +246,22 @@ signals are fused):
 | Interfaces | `/sys/class/net/<name>/{operstate,type,mtu,address,wireguard}` + `net.Interface` | `linuxparse.ClassifySysfsIface` |
 | Process sockets | `ss -tunp` (fallback: `/proc/<pid>/fd` + inode matching against `/proc/net/{tcp,tcp6,udp,udp6}`) | `linuxparse.ParseSS` |
 | Process scan | `ps -Ao pid,ppid,user,comm,args` | `netparse.ParsePS` |
+| TUN ownership | `/proc/<pid>/fdinfo/<fd>` of descriptors linked to `/dev/net/tun`, matched on the `iff:` line | `linuxparse.ParseFdinfoIff` |
 
 Interface kinds: `tun` / `tap` / `tailscale0` / `wg0` (including a `wireguard`
 sysfs directory) / `veth` / `docker0` / `cni0` / `virbr*` / `zt*` / physical.
 The hex addresses in `/proc/net/*` are decoded as little-endian words.
+
+**TUN ownership is a fact, not a guess, when the kernel can be asked.**
+`linuxCollector.TUNHolders` scans `/proc/<pid>/fd`, keeps the descriptors whose
+link target is a TUN character device, reads their `fdinfo` and returns every
+process whose `iff:` line names the egress interface. `cli.pickTUNHolder` hands
+the result to `diagnose.AttributeInterfaceWithHolder`, which reports the holding
+process with `confidence: high`, `evidence: proc-fdinfo` and a basis that quotes
+the file it read. The scan is read-only, sorted by PID, bounded by a timeout and
+never fails: a process whose descriptors belong to another user (or that a
+container hides) is simply not reported, and the report then falls back to the
+heuristic of §5.1 with `evidence: heuristic` — identical to v0.1.1.
 
 `ip rule` output is written into `Report.IPRules` (`model.IPRule`) by
 `cli.collectIPRules`, and the rule engine turns it into `POLICY_ROUTING` (see
@@ -310,6 +326,17 @@ from the hijack check, because when both hold the remediation differs.
   makes "direct vs environment proxy" two genuinely comparable real paths
 - `LocalAgent`: the peer is a fake-IP → explicitly flagged as "the SYN was
   answered by the local TUN/proxy, the real remote is unverified"
+- **Kernel numbers (Linux)**: just before the socket is closed, `tcpinfo_linux.go`
+  reads `TCP_INFO` with `getsockopt` and records `rtt_ms` (from `tcpi_rtt`,
+  microseconds) and `retransmits` (from `tcpi_total_retrans`). The struct is
+  parsed by byte offset — 68 and 100 — instead of through a Go struct, so no
+  compiler padding can move a field on amd64 or arm64; both offsets sit in the
+  prefix of `struct tcp_info` that has never changed. `rtt_scope` says what the
+  numbers were measured against: `target` for a direct dial, `proxy` for the hop
+  to the environment proxy, so a proxied probe is never read as the RTT to the
+  target. Everything is omitted — never zeroed — when the platform cannot answer
+  (macOS has no standard-library call for it) or when the kernel has no RTT
+  sample yet; a measured 0 retransmissions is a real value and is kept.
 
 ### 6.3 Application banner
 
@@ -492,9 +519,12 @@ mihomo's ladder.
 
 ### Interface ownership (`diagnose.AttributeInterface`)
 
-See §5.1. It emits `Attribution{Owner, Kind, PID, Confidence, Basis}`; `Basis`
-prints the raw evidence (interface name + kind + address + gateway + system
-network service) so a human can double-check the inference.
+See §5.1. It emits `Attribution{Owner, Kind, PID, Confidence, Basis, Evidence}`;
+`Basis` prints the raw evidence (interface name + kind + address + gateway +
+system network service) so a human can double-check the inference, and
+`Evidence` says whether that evidence was a heuristic or the kernel itself
+(`heuristic` / `proc-fdinfo`, §5.2). `AttributeInterface` is the heuristic-only
+form; `AttributeInterfaceWithHolder` takes the optional `TUNHolder`.
 
 ---
 
@@ -619,6 +649,7 @@ report.
 | Redaction | table-driven tests: URL userinfo, sensitive query parameters, credential flags, MAC / home directory / username / intranet domains, IP classification and numbering stability, and that fake-IP plus public resolver addresses survive verbatim |
 | Bilingual | catalogue completeness (identical key sets for `en` / `zh`), language resolution precedence, unknown values falling back to English |
 | Collectors | live smoke tests: every method must return within its timeout; `ProcessSockets` must never return another process's sockets |
+| Linux signals | a fake procfs tree for the `fdinfo` scan, plus a live verification that needs no CI workflow change: on GitHub Actions (or with `NETPATH_DOCTOR_LIVE=1`) an unprivileged driver runs a privileged helper through passwordless sudo, which must attribute a TUN held by a known child process with `high` / `proc-fdinfo`; the driver itself then scans a root-owned TUN and must degrade to the heuristic. A real `--redact` report (text and JSON) must not contain the runner's host name, user name or addresses |
 | Cross-platform | `go build ./...` clean for `GOOS=linux GOARCH=amd64|arm64`, `GOOS=darwin GOARCH=arm64|amd64` and `GOOS=windows`; `go test -race ./...` green |
 
 ---
@@ -633,8 +664,11 @@ report.
 - macOS `lsof` cannot see the listening ports of root processes, so
   `ENV_PROXY_DEAD` is decided by the visible listeners *and* the TCP liveness
   probe together (§6.8)
-- interface ownership is a heuristic inference, not a kernel-level fact (v0.2
-  eBPF resolves this)
+- interface ownership is a heuristic inference on macOS; on Linux it is a
+  kernel fact whenever `/proc/<pid>/fdinfo` can be read, and falls back to the
+  heuristic for processes the caller may not inspect (§5.2)
+- `rtt_ms` / `retransmits` are Linux-only: macOS exposes no per-socket RTT
+  through a standard-library call, so both fields are omitted there
 - layer 2 redaction is pseudonymisation, not anonymisation: numbering is stable
   within one report and uncorrelatable across reports, but the report still
   reveals structural facts such as "how many intranet addresses" and "how many

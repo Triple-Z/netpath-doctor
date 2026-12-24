@@ -93,6 +93,7 @@ const (
 	MsgAttrBasisNoInfer  MsgID = "attr.basis.no-infer"
 	MsgAttrBasisIface    MsgID = "attr.basis.iface"
 	MsgAttrBasisFakeIP   MsgID = "attr.basis.fakeip-range"
+	MsgAttrBasisFDInfo   MsgID = "attr.basis.fdinfo"
 	MsgAttrBasisSvcTails MsgID = "attr.basis.service-tailscale"
 	MsgAttrBasisSvcOther MsgID = "attr.basis.service-other"
 	MsgAttrBasisSep      MsgID = "attr.basis.sep"
@@ -173,6 +174,8 @@ const (
 	MsgTCPFail        MsgID = "render.tcp.fail"
 	MsgTCPOK          MsgID = "render.tcp.ok"
 	MsgTCPLocalAgent  MsgID = "render.tcp.local-agent"
+	MsgTCPRTTTarget   MsgID = "render.tcp.rtt.target"
+	MsgTCPRTTProxy    MsgID = "render.tcp.rtt.proxy"
 
 	MsgBannerNotApply MsgID = "render.banner.not-applicable"
 	MsgBannerReceived MsgID = "render.banner.received"

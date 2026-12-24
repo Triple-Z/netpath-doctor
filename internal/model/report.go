@@ -249,6 +249,14 @@ type DNSResult struct {
 	SkippedReason string      `json:"skipped_reason,omitempty"`
 }
 
+// RTTScope values say what the kernel numbers of a TCP probe are measured
+// against. A probe that went through the environment proxy only ever measured
+// the hop to the proxy, so its RTT must never be read as the RTT to the target.
+const (
+	RTTScopeTarget = "target"
+	RTTScopeProxy  = "proxy"
+)
+
 // TCPResult is the outcome of a TCP handshake probe.
 type TCPResult struct {
 	Mode       string  `json:"mode"` // direct | proxy
@@ -261,6 +269,17 @@ type TCPResult struct {
 	RemoteIP   string  `json:"remote_ip,omitempty"`
 	LocalAgent bool    `json:"local_agent_answer"` // handshake answered by a local TUN/proxy
 	Err        string  `json:"error,omitempty"`
+
+	// RTTMs and Retransmits come from the kernel's TCP_INFO for the probe
+	// socket, read while the connection is still open. They are pointers so
+	// that "the platform cannot answer" is omitted instead of being reported
+	// as a misleading 0; a measured 0 retransmissions is a real value and is
+	// kept.
+	RTTMs       *float64 `json:"rtt_ms,omitempty"`
+	Retransmits *int     `json:"retransmits,omitempty"`
+	// RTTScope is RTTScopeTarget or RTTScopeProxy. It is only set when the
+	// kernel numbers above were actually read.
+	RTTScope string `json:"rtt_scope,omitempty"`
 }
 
 // BannerResult is the outcome of a plain-text application banner read.

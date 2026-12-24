@@ -89,14 +89,18 @@ internal/
     collector_other.go      //go:build !darwin && !linux
     ebpf_linux.go           //go:build linux   （v0.2 桩）
     ebpf_other.go           //go:build !linux
+    tunholder.go            TUNHolder：进程持有 TUN 设备的内核级证据
+    tunholder_linux.go      //go:build linux   /proc/<pid>/fdinfo 扫描
   parse/
     netparse/               IP 分类(fake-ip/CGNAT/…)、代理环境、ps、lsof、路由语义
     darwinparse/            scutil --dns / scutil --proxy / route -n get / ifconfig / netstat -rn / dscacheutil
-    linuxparse/             ip route get(JSON+文本) / ip rule / resolv.conf / resolvectl / sysfs / ss
+    linuxparse/             ip route get(JSON+文本) / ip rule / resolv.conf / resolvectl / sysfs / ss / /proc fdinfo
   probe/
     dnsmsg.go               自带 DNS 报文编解码（避免引入第三方依赖）
     dns.go                  system / raw UDP / DoH 三路解析 + 劫持判定
     tcp.go                  TCP 握手、HTTP CONNECT / SOCKS5 代理拨号、Banner、WebSocket、SSE
+    tcpinfo_linux.go        //go:build linux   关闭前读 TCP_INFO（RTT + 重传）
+    tcpinfo_other.go        //go:build !linux  空实现，字段省略而不是伪造
     http.go                 TLS 握手 + MITM 判定、HTTP/1.1 & HTTP/2
   redact/redact.go          双层脱敏：常驻凭据抹除 + --redact 伪匿名（见 §10）
   i18n/                     零依赖中英双语目录、--lang / NETPATH_LANG / LANG 解析（见 §4.1）
@@ -224,9 +228,19 @@ type Collector interface {
 | 网卡 | `/sys/class/net/<name>/{operstate,type,mtu,address,wireguard}` + `net.Interface` | `linuxparse.ClassifySysfsIface` |
 | 进程套接字 | `ss -tunp`（回退 `/proc/<pid>/fd` + `/proc/net/{tcp,tcp6,udp,udp6}` inode 匹配） | `linuxparse.ParseSS` |
 | 进程扫描 | `ps -Ao pid,ppid,user,comm,args` | `netparse.ParsePS` |
+| TUN 归属 | 指向 `/dev/net/tun` 的描述符对应的 `/proc/<pid>/fdinfo/<fd>`，匹配 `iff:` 行 | `linuxparse.ParseFdinfoIff` |
 
 网卡类型区分：`tun`/`tap`/`tailscale0`/`wg0`（含 `wireguard` sysfs 目录）/`veth`/`docker0`/`cni0`/`virbr*`/`zt*`/物理口。
 `/proc/net/*` 的 hex 地址按 little-endian word 解码。
+
+**只要内核能回答，TUN 归属就是事实而不是猜测。**
+`linuxCollector.TUNHolders` 扫描 `/proc/<pid>/fd`，只保留链接目标是 TUN 字符设备的
+描述符，读它们的 `fdinfo`，返回 `iff:` 行命中出口网卡的全部进程。
+`cli.pickTUNHolder` 把结果交给 `diagnose.AttributeInterfaceWithHolder`，
+后者以 `confidence: high`、`evidence: proc-fdinfo` 报告持有进程，并在依据里写明
+读的是哪个文件。整个扫描只读、按 PID 排序、带超时、且永不报错：属于别的用户
+（或被容器隐藏）的进程只是不会被报告，此时报告回落到 §5.1 的启发式并标
+`evidence: heuristic`，与 v0.1.1 完全一致。
 
 `ip rule` 的结果由 `cli.collectIPRules` 写进 `Report.IPRules`（`model.IPRule`），
 规则引擎据此产出 `POLICY_ROUTING`（见 §8）。Linux 主机自带的三条规则
@@ -279,6 +293,14 @@ DoH 传输层把 `DialContext` 钉死到字面 IP（`1.1.1.1` / `8.8.8.8` / `9.9
   用户名/密码两种方法，按服务端选择）握手，因此「直连 vs 环境变量代理」是可实测
   对比的两条真实链路
 - `LocalAgent`：远端是 fake-IP → 明确标注「SYN 由本机 TUN 应答，真实远端未验证」
+- **内核数据（Linux）**：关闭套接字前，`tcpinfo_linux.go` 用 `getsockopt` 读
+  `TCP_INFO`，记录 `rtt_ms`（来自 `tcpi_rtt`，微秒）与 `retransmits`
+  （来自 `tcpi_total_retrans`）。结构体按字节偏移解析——68 与 100——而不是通过
+  Go 结构体，因此 amd64 与 arm64 上都不会被编译器填充挪位；这两个偏移位于
+  `struct tcp_info` 中从未变动的前缀里。`rtt_scope` 说明这些数字是相对谁量的：
+  直连为 `target`，经环境变量代理为 `proxy`，因此经代理的探测绝不会被读成到
+  目标的 RTT。平台无法回答（macOS 没有对应的标准库调用）或内核尚无 RTT 样本时，
+  字段整体省略而不是填 0；实测为 0 的重传是真实值，会保留。
 
 ### 6.3 应用层首包（Banner）
 
@@ -433,8 +455,11 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 
 ### 网卡归属（`diagnose.AttributeInterface`）
 
-见 §5.1。输出 `Attribution{Owner, Kind, PID, Confidence, Basis}`，
-`Basis` 会把「网卡名 + kind + 地址 + 网关 + 系统网络服务」这些证据原样打印出来，便于人工复核。
+见 §5.1。输出 `Attribution{Owner, Kind, PID, Confidence, Basis, Evidence}`，
+`Basis` 会把「网卡名 + kind + 地址 + 网关 + 系统网络服务」这些证据原样打印出来，
+便于人工复核；`Evidence` 说明这份证据是启发式还是内核本身给的
+（`heuristic` / `proc-fdinfo`，见 §5.2）。`AttributeInterface` 是纯启发式形式，
+`AttributeInterfaceWithHolder` 额外接受可选的 `TUNHolder`。
 
 ---
 
@@ -537,6 +562,7 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 | 脱敏 | 表驱动单测：URL userinfo、敏感 Query、凭据参数、MAC / 家目录 / 用户名 / 内网域名、IP 分类与编号稳定性、fake-IP 与公共解析器地址必须原样保留 |
 | 双语 | 目录完整性（`en` / `zh` 键集合一致）、语言解析优先级、未知取值回落英文 |
 | 采集器 | 真机冒烟：所有方法必须在超时内返回；`ProcessSockets` 绝不能返回别的进程的套接字 |
+| Linux 信号 | `fdinfo` 扫描用伪造的 procfs 树做单测；另有无需改动 CI workflow 的实机验证：在 GitHub Actions 上（或显式设置 `NETPATH_DOCTOR_LIVE=1`）由非特权驱动进程通过免密 sudo 拉起特权辅助进程，后者必须把「由已知子进程持有的 TUN」判为 `high` / `proc-fdinfo`；驱动进程自己再去扫描一张 root 持有的 TUN，必须降级为启发式。真实 `--redact` 报告（文本与 JSON）不得包含运行器的主机名、用户名与地址 |
 | 跨平台 | `GOOS=linux GOARCH=amd64|arm64`、`GOOS=darwin GOARCH=arm64|amd64`、`GOOS=windows` 均 `go build ./...` 零错误；`go test -race ./...` 全绿 |
 
 ---
@@ -547,6 +573,9 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 - DoH 只支持 GET（RFC 8484），不支持 POST
 - Linux 的 `resolvectl` 解析未覆盖 `DNSOverTLS` / `DNSSEC` 的全部字段
 - macOS `lsof` 看不到 root 进程的监听端口，因此 `ENV_PROXY_DEAD` 依赖可见监听者 + TCP 探活结果共同判断（见 §6.8）
-- 网卡归属是启发式推断，不是内核级事实（v0.2 eBPF 解决）
+- 网卡归属在 macOS 上是启发式推断；在 Linux 上，只要能读到 `/proc/<pid>/fdinfo`
+  就是内核级事实，读不到（无权查看的进程）时回落到启发式（见 §5.2）
+- `rtt_ms` / `retransmits` 仅 Linux 可用：macOS 没有可通过标准库读取的每套接字
+  RTT，这两个字段在该平台直接省略
 - 脱敏的第二层是伪匿名而非匿名：同一份报告内编号稳定，跨报告不可关联，但报告里
   仍会暴露「有几个内网地址」「有几个公网地址」这类结构信息，以及产品名与证书组织名

@@ -768,7 +768,7 @@ var machineFields = set(`Report.Tool Report.Version Report.Platform Report.Mode 
 	Finding.Severity Finding.Code Finding.Layer Target.Scheme EnvProxy.SetKeys Agent.Kind Interface.Kind
 	Socket.Proto Socket.Family Socket.State Listener.Proto DNSSource.Kind TCPResult.Mode TCPResult.ProxyKind
 	TLSResult.Version TLSResult.CipherSuite TLSResult.ALPN HTTPResult.Label HTTPResult.Mode HTTPResult.Proto
-	Attribution.Kind Attribution.Confidence`)
+	Attribution.Kind Attribution.Confidence Attribution.Evidence TCPResult.RTTScope`)
 
 var timeType = reflect.TypeOf(time.Time{})
 

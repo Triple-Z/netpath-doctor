@@ -371,6 +371,52 @@ type ipRulesCollector interface {
 	IPRules(ctx context.Context) []linuxparse.IPRule
 }
 
+// tunHolderCollector is implemented by the Linux collector only. It answers
+// "which process really holds this interface" from /proc/<pid>/fdinfo; every
+// other platform has no such view, so the assertion yields nothing and the
+// ownership stays a heuristic.
+type tunHolderCollector interface {
+	TUNHolders(ctx context.Context, iface string) []platform.TUNHolder
+}
+
+// tunScanTimeout bounds the /proc scan. It is an evidence upgrade, never a
+// reason to stall the report.
+const tunScanTimeout = 3 * time.Second
+
+// pickTUNHolder asks the collector for kernel evidence about the egress
+// interface and returns nil when there is none — a nil result is not an error,
+// it just means the heuristic stays in charge.
+func pickTUNHolder(ctx context.Context, col platform.Collector, agents []model.Agent, iface *model.Interface) *diagnose.TUNHolder {
+	if iface == nil || iface.Name == "" {
+		return nil
+	}
+	tc, ok := col.(tunHolderCollector)
+	if !ok {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, tunScanTimeout)
+	defer cancel()
+	holders := tc.TUNHolders(cctx, iface.Name)
+	if len(holders) == 0 {
+		return nil
+	}
+	// Several processes can share one TUN (a daemon and its helper). The
+	// collector returns them sorted by PID; prefer one we already recognise as
+	// a network agent so the report names the daemon.
+	for _, h := range holders {
+		for _, a := range agents {
+			if a.PID == h.PID {
+				return toDiagnoseHolder(h)
+			}
+		}
+	}
+	return toDiagnoseHolder(holders[0])
+}
+
+func toDiagnoseHolder(h platform.TUNHolder) *diagnose.TUNHolder {
+	return &diagnose.TUNHolder{PID: h.PID, Comm: h.Comm, Source: h.Source}
+}
+
 // collectIPRules wires the (previously unused) `ip rule list` collector into
 // the report so the diagnose layer can explain policy routing.
 func collectIPRules(ctx context.Context, col platform.Collector, rep *model.Report) {
@@ -514,7 +560,8 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 	if len(rep.Routes) > 0 {
 		egressRoute = &rep.Routes[0]
 	}
-	attr := diagnose.AttributeInterface(lang, egressIface, egressRoute, rep.Agents, services)
+	attr := diagnose.AttributeInterfaceWithHolder(lang, egressIface, egressRoute, rep.Agents, services,
+		pickTUNHolder(ctx, col, rep.Agents, egressIface))
 
 	// --- probes ----------------------------------------------------------
 	primaryIP := ""

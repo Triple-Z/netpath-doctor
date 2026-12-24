@@ -71,6 +71,7 @@ var zhCatalog = map[MsgID]string{
 	MsgAttrBasisNoInfer:  "无法从地址/名称推断归属",
 	MsgAttrBasisIface:    "网卡 {name} kind={kind}",
 	MsgAttrBasisFakeIP:   "地址/网关落在 fake-ip 段",
+	MsgAttrBasisFDInfo:   "{source} 显示 iff: {name}，由 pid {pid}（{comm}）持有",
 	MsgAttrBasisSvcTails: "系统网络服务含 Tailscale",
 	MsgAttrBasisSvcOther: "系统网络服务含 {service}",
 	MsgAttrBasisSep:      "；",
@@ -149,6 +150,8 @@ var zhCatalog = map[MsgID]string{
 	MsgTCPFail:        "{label} 失败",
 	MsgTCPOK:          "{label}  OK",
 	MsgTCPLocalAgent:  "对端是 fake-IP：握手由本机 TUN/代理应答，真实远端尚未验证",
+	MsgTCPRTTTarget:   "内核 TCP_INFO：rtt {rtt}ms，重传 {retrans} 次（本套接字到拨号地址）",
+	MsgTCPRTTProxy:    "内核 TCP_INFO：rtt {rtt}ms，重传 {retrans} 次（本套接字到代理这一跳，不是目标）",
 
 	MsgBannerNotApply: "端口不适用（服务端不先发言，或已走 TLS）",
 	MsgBannerReceived: "收到 {bytes} 字节",

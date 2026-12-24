@@ -561,6 +561,9 @@ func tcpSection(r *model.Report, lang i18n.Lang) []Section {
 			Level:  LOK,
 			Note:   fmt.Sprintf("%.1fms  %s → %s", t.DurationMs, t.LocalAddr, t.RemoteAddr),
 		})
+		if item, ok := tcpInfoItem(lang, t); ok {
+			s.Items = append(s.Items, item)
+		}
 		if t.LocalAgent {
 			s.Items = append(s.Items, Item{
 				Prefix: "⚠",
@@ -570,6 +573,30 @@ func tcpSection(r *model.Report, lang i18n.Lang) []Section {
 		}
 	}
 	return []Section{s}
+}
+
+// tcpInfoItem renders the kernel numbers a probe socket carried.
+//
+// It returns false when the probe has none, so a platform that cannot answer
+// shows nothing at all rather than a line of zeroes. The wording depends on
+// the scope: a probe that went through the environment proxy only ever
+// measured the hop to the proxy and must not be read as the RTT to the target.
+func tcpInfoItem(lang i18n.Lang, t model.TCPResult) (Item, bool) {
+	if t.RTTMs == nil || t.Retransmits == nil {
+		return Item{}, false
+	}
+	id := i18n.MsgTCPRTTTarget
+	if t.RTTScope == model.RTTScopeProxy {
+		id = i18n.MsgTCPRTTProxy
+	}
+	return Item{
+		Prefix: "•",
+		Text: i18n.T(lang, id, i18n.Vars{
+			"rtt":     strconv.FormatFloat(*t.RTTMs, 'f', 2, 64),
+			"retrans": *t.Retransmits,
+		}),
+		Level: LDim,
+	}, true
 }
 
 func bannerSection(r *model.Report, lang i18n.Lang) []Section {

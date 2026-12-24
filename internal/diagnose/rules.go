@@ -25,6 +25,28 @@ type Attribution struct {
 	PID        int    `json:"pid,omitempty"`
 	Confidence string `json:"confidence"` // high | medium | low
 	Basis      string `json:"basis"`
+	// Evidence says how the ownership was established: EvidenceHeuristic
+	// (address / route / process-list inference) or EvidenceProcFDInfo (the
+	// kernel itself named the interface in /proc/<pid>/fdinfo).
+	Evidence string `json:"evidence,omitempty"`
+}
+
+// Ownership evidence kinds.
+const (
+	EvidenceHeuristic  = "heuristic"
+	EvidenceProcFDInfo = "proc-fdinfo"
+)
+
+// TUNHolder is the deterministic evidence that a process owns a TUN device:
+// /proc/<pid>/fdinfo reported the interface name for one of its descriptors.
+//
+// diagnose deliberately does not import internal/platform (that would create an
+// import cycle through the CLI), so the collector result is handed over in this
+// mirrored shape.
+type TUNHolder struct {
+	PID    int
+	Comm   string
+	Source string
 }
 
 // tunAgentKinds are the daemon kinds that create fake-IP capable TUN devices.
@@ -73,12 +95,25 @@ func detail(lang i18n.Lang, code string, vars i18n.Vars) string {
 // macOS gives no reliable utun owner, so this combines interface addressing
 // (fake-IP / CGNAT / WireGuard), route shape and the process list.
 func AttributeInterface(lang i18n.Lang, iface *model.Interface, route *model.Route, agents []model.Agent, services []string) Attribution {
+	return AttributeInterfaceWithHolder(lang, iface, route, agents, services, nil)
+}
+
+// AttributeInterfaceWithHolder is AttributeInterface plus the kernel evidence
+// that a process really holds the interface.
+//
+// A non-nil holder wins over every heuristic: the kernel named the device in
+// /proc/<pid>/fdinfo, so the ownership is a fact and the confidence is high.
+// A nil holder means the evidence could not be read (another user's process, a
+// platform without it) and the result is exactly the heuristic one — never an
+// error, never a guess dressed up as a fact.
+func AttributeInterfaceWithHolder(lang i18n.Lang, iface *model.Interface, route *model.Route, agents []model.Agent, services []string, holder *TUNHolder) Attribution {
 	lang = i18n.OrDefault(lang)
 	if iface == nil {
 		return Attribution{
 			Owner:      i18n.T(lang, i18n.MsgAttrOwnerUnknown),
 			Confidence: "low",
 			Basis:      i18n.T(lang, i18n.MsgAttrBasisNoIface),
+			Evidence:   EvidenceHeuristic,
 		}
 	}
 	switch iface.Kind {
@@ -88,6 +123,7 @@ func AttributeInterface(lang i18n.Lang, iface *model.Interface, route *model.Rou
 			Kind:       "loopback",
 			Confidence: "high",
 			Basis:      iface.Name,
+			Evidence:   EvidenceHeuristic,
 		}
 	case "physical", "wireless-adhoc":
 		return Attribution{
@@ -95,7 +131,12 @@ func AttributeInterface(lang i18n.Lang, iface *model.Interface, route *model.Rou
 			Kind:       "physical",
 			Confidence: "high",
 			Basis:      iface.Name,
+			Evidence:   EvidenceHeuristic,
 		}
+	}
+
+	if holder != nil && holder.PID > 0 {
+		return holderAttribution(lang, iface, agents, holder)
 	}
 
 	wantsKind := ""
@@ -116,6 +157,7 @@ func AttributeInterface(lang i18n.Lang, iface *model.Interface, route *model.Rou
 			Kind:       iface.Kind,
 			Confidence: "low",
 			Basis:      i18n.T(lang, i18n.MsgAttrBasisNoInfer),
+			Evidence:   EvidenceHeuristic,
 		}
 	}
 
@@ -153,6 +195,7 @@ func AttributeInterface(lang i18n.Lang, iface *model.Interface, route *model.Rou
 			Kind:       wantsKind,
 			Confidence: "low",
 			Basis:      basis,
+			Evidence:   EvidenceHeuristic,
 		}
 	}
 	best := candidates[0]
@@ -166,6 +209,42 @@ func AttributeInterface(lang i18n.Lang, iface *model.Interface, route *model.Rou
 		PID:        best.PID,
 		Confidence: conf,
 		Basis:      basis,
+		Evidence:   EvidenceHeuristic,
+	}
+}
+
+// holderAttribution turns kernel evidence into an attribution. The process that
+// holds the descriptor is the owner; when it also happens to be a daemon we
+// already recognise, its product name and kind are used so the report stays
+// consistent with the process list.
+func holderAttribution(lang i18n.Lang, iface *model.Interface, agents []model.Agent, holder *TUNHolder) Attribution {
+	owner := strings.TrimSpace(holder.Comm)
+	kind := iface.Kind
+	for _, a := range agents {
+		if a.PID != holder.PID {
+			continue
+		}
+		if a.Name != "" {
+			owner = a.Name
+		}
+		if a.Kind != "" {
+			kind = a.Kind
+		}
+		break
+	}
+	if owner == "" {
+		owner = i18n.T(lang, i18n.MsgAttrOwnerUnknown)
+	}
+	return Attribution{
+		Owner:      owner,
+		Kind:       kind,
+		PID:        holder.PID,
+		Confidence: "high",
+		Basis: i18n.T(lang, i18n.MsgAttrBasisFDInfo, i18n.Vars{
+			"source": holder.Source, "name": iface.Name,
+			"pid": holder.PID, "comm": holder.Comm,
+		}),
+		Evidence: EvidenceProcFDInfo,
 	}
 }
 

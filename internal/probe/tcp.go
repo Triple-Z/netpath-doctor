@@ -89,8 +89,35 @@ func DialTCP(ctx context.Context, opts TCPOptions) model.TCPResult {
 	// A fake-IP destination means the SYN was answered by the local TUN stack,
 	// not by the real remote server.
 	res.LocalAgent = netparse.IsFakeIPString(res.RemoteIP)
+	recordTCPInfo(&res, conn)
 	_ = conn.Close()
 	return res
+}
+
+// recordTCPInfo stores the kernel's view of the probe socket (RTT and
+// retransmissions) while the connection is still open, because TCP_INFO is
+// gone the moment the descriptor is closed.
+//
+// Nothing is recorded when the platform cannot answer, so an unavailable
+// measurement is omitted rather than reported as a misleading 0. An RTT of 0
+// means the kernel has no sample yet and is omitted for the same reason,
+// while a measured 0 retransmissions is a real value and is kept.
+func recordTCPInfo(res *model.TCPResult, conn net.Conn) {
+	rttUs, retrans, ok := tcpInfo(conn)
+	if !ok {
+		return
+	}
+	scope := model.RTTScopeTarget
+	if res.Mode == "proxy" {
+		scope = model.RTTScopeProxy
+	}
+	retransmits := int(retrans)
+	res.Retransmits = &retransmits
+	res.RTTScope = scope
+	if rttUs > 0 {
+		ms := float64(rttUs) / 1000.0
+		res.RTTMs = &ms
+	}
 }
 
 // dialViaProxy establishes a tunnel through an HTTP CONNECT or SOCKS5 proxy and
