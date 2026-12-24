@@ -113,20 +113,22 @@ were not measured; the load is far above ordinary desktop use; the prototype
 reported two drop reasons, the released program all that indicate a drop.
 `ebpf/bench` repeats the measurement with the released program.
 
-The released program was measured the same way, once per load with ten rounds
-(GitHub runners with kernel 7.0, and a local arm64 virtual machine with 6.8). The
-amd64 loads ran on different CPU models. No event was lost, at up to about
-150,000 events per second.
+The released program was measured the same way, once per load with ten rounds:
+one CI run on GitHub runners with kernel 7.0, and one run on a local arm64
+virtual machine with 6.8. The amd64 loads ran on different CPU models, so a rerun
+differs by a few percent. No event was lost on the amd64 runner; on arm64 the
+short-connection loads lost one to four events per mode, at up to about 160,000
+events per second.
 
 | Load | Mode | amd64 runner | arm64 runner | arm64 local | CPU per unit (same order) |
 | --- | --- | --- | --- | --- | --- |
-| Bulk TCP | target mode | +0.2% | −1.9% | −1.1% | +0.1% / +1.0% / +1.3% |
-| UDP, 64 bytes | target mode | −7.9% | −7.8% | −9.5% | +8.8% / +8.7% / +10.4% |
-| UDP, 64 bytes | `--watch` | +0.1% | +0.1% | −4.0% (unsteady) | 0.0% / +0.1% / +4.1% |
-| Short connections of other processes | target mode | −3.9% | −5.7% | −1.4% | +3.5% / +5.3% / +2.0% |
-| Short connections of other processes | `--watch` | −1.6% | −2.9% | −0.8% | −0.3% / +1.5% / +0.5% |
-| Short connections, followed | `--watch` | −0.9% | −6.6% | −3.5% | +12.1% / +17.5% / +21.3% |
-| Short connections, followed | target mode | −1.9% | −12.0% | −4.1% | +20.7% / +30.6% / +22.1% |
+| Bulk TCP | target mode | −1.1% | −2.1% | −2.3% | +3.3% / +2.4% / +2.4% |
+| UDP, 64 bytes | target mode | −6.6% | −10.7% | −6.3% | +8.2% / +12.1% / +6.7% |
+| UDP, 64 bytes | `--watch` | −1.8% | +0.2% | −0.3% | +2.0% / −0.1% / +0.2% |
+| Short connections of other processes | target mode | −3.6% | −8.7% | −1.9% | +3.0% / +7.2% / +3.1% |
+| Short connections of other processes | `--watch` | −1.7% | −4.6% | −1.1% | +2.6% / +2.8% / +1.2% |
+| Short connections, followed | `--watch` | −0.7% | −4.4% | −2.1% | +12.0% / +23.7% / +24.5% |
+| Short connections, followed | target mode | −2.0% | −10.1% | −3.0% | +20.0% / +39.6% / +28.7% |
 
 The CPU figures include writing and reading the event stream, which the
 prototype measurement left out.
@@ -142,6 +144,7 @@ offers, not its version number.
 | 6.1 and current stable, amd64 and arm64 | every scenario tested in virtual machines |
 | 6.6, 6.12, 6.18 | loading and cleanup tested |
 | Ubuntu 22.04, 24.04, 26.04 (GitHub runners) | every scenario tested |
+| A local arm64 virtual machine (Ubuntu 24.04, kernel 6.8) | every scenario tested, lockdown excepted |
 | Kernel lockdown `integrity` | tested, works |
 | Kernel lockdown `confidentiality` | **does not work**: it forbids eBPF from reading kernel memory |
 | Inside a container | refused: process IDs would not match. Run it on the host |
@@ -161,11 +164,12 @@ Whenever something is missing, the normal diagnosis runs unchanged and
 
 - TCP only: no QUIC / HTTP3, no DNS.
 - The kernel skips an eBPF program that interrupts itself on the same CPU. This
-  counts as a lost event. On the CI runners it happened about once in tens of
-  thousands of connections under full load; in small virtual machines with
-  kernel 7.3 up to 76 times during 255 connections, although all 205 of the
-  followed process were still recorded. The kernel does not say whose event was
-  skipped, so the conclusions of the kind "not seen" are switched off either way.
+  counts as a lost event. In the benchmark it happened once in roughly 130,000 to
+  650,000 short connections, and in the small virtual machines between 0 and 76
+  times during 255 connections (24 and 48 in the latest run), although all 205
+  connections of the followed process were still recorded. The kernel does not
+  say whose event was skipped, so the conclusions of the kind "not seen" are
+  switched off either way.
 - Outgoing connections only; processes started after `--watch` began are not
   covered, and connections opened earlier only appear in the socket list.
 - Packets dropped by a network driver before the kernel builds its packet
