@@ -69,7 +69,7 @@ func main() {
 		msg := err.Error()
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) && len(ve.Log) > 0 {
-			msg += " | " + strings.Join(ve.Log[max(0, len(ve.Log)-3):], " | ")
+			msg += " | " + strings.Join(ve.Log[max(0, len(ve.Log)-12):], " | ")
 		}
 		_ = out.Encode(Line{Type: "error", Error: msg})
 		os.Exit(1)

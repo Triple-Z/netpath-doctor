@@ -668,14 +668,18 @@ func TestCapabilities(t *testing.T) {
 }
 
 func TestNonGPLIsRejected(t *testing.T) {
-	_, err := start(t, "-license", "Proprietary")
-	if err == nil {
-		t.Fatal("loaded without a GPL-compatible license")
+	for _, hook := range tracer.AllHooks {
+		t.Run(hook, func(t *testing.T) {
+			_, err := start(t, "-license", "Proprietary", "-hooks", hook)
+			if err == nil {
+				t.Fatal("loaded without a GPL-compatible license")
+			}
+			if !strings.Contains(err.Error(), "GPL") {
+				t.Errorf("rejected for another reason: %v", err)
+			}
+			t.Log(err)
+		})
 	}
-	if !strings.Contains(err.Error(), "GPL") {
-		t.Errorf("rejected for another reason: %v", err)
-	}
-	t.Log(err)
 }
 
 // residue lists loaded programs and maps of this experiment.
