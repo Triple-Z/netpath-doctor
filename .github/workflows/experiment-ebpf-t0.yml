@@ -1,0 +1,118 @@
+# Throwaway workflow of the T0 experiment; runs for this branch only.
+name: eBPF T0
+
+on:
+  push:
+    branches:
+      - experiment/ebpf-t0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ebpf-t0
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: ebpf
+
+jobs:
+  object:
+    name: Object is reproducible
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ebpf/go.mod
+          cache: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-18 llvm-18 libbpf-dev >/dev/null
+      - run: |
+          BPF2GO_CC=clang-18 BPF2GO_STRIP=llvm-strip-18 \
+          BPF2GO_CFLAGS="-I/usr/include/$(uname -m)-linux-gnu" go generate ./bpf
+          sha256sum bpf/ktrace_bpfel.o
+          git diff --exit-code -- bpf
+      - run: go vet ./...
+
+  host:
+    name: Root on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ebpf/go.mod
+          cache: false
+      - name: Environment
+        run: |
+          uname -srm
+          id -u; sudo id -u
+          sudo cat /sys/kernel/security/lockdown || true
+          sysctl kernel.unprivileged_bpf_disabled kernel.perf_event_paranoid
+          grep -m1 'model name' /proc/cpuinfo || true
+          nproc
+      - name: Build
+        run: |
+          export CGO_ENABLED=0
+          go build -trimpath -o bin/t0trace-$(go env GOARCH) ./cmd/t0trace
+          go build -trimpath -o bin/t0bench-$(go env GOARCH) ./cmd/t0bench
+          go test -c -o bin/t0.test ./t0
+      - name: Integration
+        working-directory: ebpf/t0
+        run: sudo env T0=1 ../bin/t0.test -test.v
+      - name: Overhead
+        if: ${{ startsWith(matrix.os, 'ubuntu-24.04') }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends iperf3 >/dev/null
+          sudo ./bin/t0bench-$(go env GOARCH) -rounds 10 >bench.jsonl
+          echo '--- samples'; cat bench.jsonl
+
+  vm:
+    name: VM ${{ matrix.arch }} ${{ matrix.kernel }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        kernel: ['6.1', '6.6', '6.12', '6.18', stable]
+    env:
+      CGO_ENABLED: '0'
+      GOARCH: ${{ matrix.arch }}
+      T0: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ebpf/go.mod
+          cache: false
+      - uses: go-vimto/vimto@ba5e860b2dab74788ee9ab69e962d1e892b59f76 # v0.5.0
+        with:
+          qemu_arch: ${{ matrix.arch }}
+      - run: go build -trimpath -o bin/t0trace-${{ matrix.arch }} ./cmd/t0trace
+      - name: Integration
+        run: |
+          userland=()
+          if [ "${{ matrix.arch }}" = arm64 ]; then userland=(-userland alpine); fi
+          vimto -sudo -memory size=1G -smp cpus=2 -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} "${userland[@]}" -- \
+            go test -v -count=1 -timeout 15m ./t0
