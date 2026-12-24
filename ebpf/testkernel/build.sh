@@ -9,13 +9,13 @@ curl -fsSL -o linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v${version%%
 echo "$sum  linux.tar.xz" | sha256sum -c -
 tar -xf linux.tar.xz --strip-components=1
 make -s defconfig
-scripts/config --disable MODULES
 scripts/kconfig/merge_config.sh -m .config "$here/config" >/dev/null
 make -s olddefconfig
 for o in VETH TUN NET_NS NF_TABLES NF_TABLES_IPV4 BPF_SYSCALL BPF_JIT BPF_EVENTS \
 	DEBUG_INFO_BTF 9P_FS OVERLAY_FS NET_9P_VIRTIO VIRTIO_NET; do
-	grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o is missing"; exit 1; }
+	grep -q "^CONFIG_$o=y" .config || { echo "CONFIG_$o is missing"; missing=1; }
 done
+[ -z "${missing:-}" ]
 case $(uname -m) in
 x86_64) target=bzImage image=arch/x86/boot/bzImage ;;
 aarch64) target=Image image=arch/arm64/boot/Image ;;

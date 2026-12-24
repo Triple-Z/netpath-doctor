@@ -1,4 +1,5 @@
-# Fragment on top of defconfig (without modules) for the T0 virtual machines.
+# Fragment on top of defconfig for the T0 virtual machines. Modules are never
+# built, but 6.1 has no BPF_JIT without CONFIG_MODULES.
 # Boot under vimto
 CONFIG_9P_FS=y
 CONFIG_NET_9P=y
@@ -27,6 +28,7 @@ CONFIG_PVH=y
 CONFIG_VT=y
 CONFIG_UNIX98_PTYS=y
 # BPF
+CONFIG_MODULES=y
 CONFIG_BPF_SYSCALL=y
 CONFIG_BPF_JIT=y
 CONFIG_KPROBES=y
@@ -50,7 +52,6 @@ CONFIG_NF_TABLES=y
 CONFIG_NF_TABLES_INET=y
 CONFIG_NF_TABLES_IPV4=y
 # Smaller build
-# CONFIG_MODULES is not set
 # CONFIG_WERROR is not set
 # CONFIG_DRM is not set
 # CONFIG_SOUND is not set

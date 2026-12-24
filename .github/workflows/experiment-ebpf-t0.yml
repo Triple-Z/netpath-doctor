@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ebpf-t0
-  cancel-in-progress: true
+  group: ebpf-t0-${{ github.sha }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -42,7 +42,8 @@ jobs:
           C_INCLUDE_PATH="/usr/include/$(uname -m)-linux-gnu" go generate ./bpf
           sha256sum bpf/ktrace_bpfel.o
           git diff --exit-code -- bpf
-      - run: go vet ./...
+      # With cgo, Go rejects the C file next to the package.
+      - run: CGO_ENABLED=0 go vet ./...
 
   host:
     name: Root on ${{ matrix.os }}
