@@ -48,6 +48,7 @@ struct sk_buff {
 	__be16 protocol;
 	__u16 network_header;
 	__u32 len;
+	__u32 data_len;		// bytes that are not in the linear part
 	unsigned char *head, *data;
 } CORE;
 struct tcp_sock { __u32 total_retrans; } CORE;
@@ -228,26 +229,47 @@ static __always_inline void emit_ambiguous(__u64 conn)
 }
 
 // peer_of reads the address and port the socket is connected to. Every read
-// goes through CO-RE: in the packet hooks the socket is not a typed argument.
-static __always_inline void peer_of(struct sock *sk, __u32 *family, __u16 *dport, __u8 *daddr)
+// goes through CO-RE, because in the packet hooks the socket is not a typed
+// argument, and reports whether it could read them: the socket may be one
+// whose memory is gone.
+static __always_inline bool peer_of(struct sock *sk, __u32 *family, __u16 *dport, __u8 *daddr)
 {
-	*dport = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
-	if (BPF_CORE_READ(sk, __sk_common.skc_family) == 2) {
+	__be32 d4 = 0;
+	__u16 f = 0;
+
+	if (bpf_core_read(&f, sizeof(f), &sk->__sk_common.skc_family) ||
+	    bpf_core_read(dport, sizeof(*dport), &sk->__sk_common.skc_dport))
+		return false;
+	*dport = bpf_ntohs(*dport);
+	if (f == 2) {
+		if (bpf_core_read(&d4, sizeof(d4), &sk->__sk_common.skc_daddr))
+			return false;
 		*family = 4;
-		BPF_CORE_READ_INTO((__be32 *)daddr, sk, __sk_common.skc_daddr);
+		__builtin_memcpy(daddr, &d4, 4);
 	} else {
+		if (bpf_core_read(daddr, 16, &sk->__sk_common.skc_v6_daddr))
+			return false;
 		*family = 6;
-		BPF_CORE_READ_INTO((struct in6_addr *)daddr, sk, __sk_common.skc_v6_daddr);
 	}
+	return true;
 }
 
 // local_of reads the address of the local end, zero while it is not chosen.
-static __always_inline void local_of(struct sock *sk, __u8 *saddr)
+static __always_inline bool local_of(struct sock *sk, __u8 *saddr)
 {
-	if (BPF_CORE_READ(sk, __sk_common.skc_family) == 2)
-		BPF_CORE_READ_INTO((__be32 *)saddr, sk, __sk_common.skc_rcv_saddr);
-	else
-		BPF_CORE_READ_INTO((struct in6_addr *)saddr, sk, __sk_common.skc_v6_rcv_saddr);
+	__be32 s4 = 0;
+	__u16 f = 0;
+
+	if (bpf_core_read(&f, sizeof(f), &sk->__sk_common.skc_family))
+		return false;
+	if (f == 2) {
+		if (bpf_core_read(&s4, sizeof(s4), &sk->__sk_common.skc_rcv_saddr))
+			return false;
+		__builtin_memcpy(saddr, &s4, 4);
+	} else if (bpf_core_read(saddr, 16, &sk->__sk_common.skc_v6_rcv_saddr)) {
+		return false;
+	}
+	return true;
 }
 
 static __always_inline bool all_zero(const __u8 *a, int n)
@@ -267,26 +289,31 @@ static __always_inline bool all_zero(const __u8 *a, int n)
 static __always_inline bool same_socket(struct sock *sk, const struct conn *c)
 {
 	__u8 daddr[16] = {}, saddr[16] = {};
-	__u32 family;
+	__u64 cookie = 0;
+	__u32 family, netns = 0, uid = 0;
+	struct net *net = 0;
 	__u16 dport;
 
 	// The cookie is made in the state hook, where the socket is a typed
-	// argument; here it is only read.
-	if (BPF_CORE_READ(sk, __sk_common.skc_cookie.counter) != c->cookie)
+	// argument; here it is only read. A read that fails means that this is not
+	// the socket any more, and that is treated as "another socket".
+	if (bpf_core_read(&cookie, sizeof(cookie), &sk->__sk_common.skc_cookie.counter) ||
+	    cookie != c->cookie)
 		return false;
-	if (BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum) != c->open_netns)
+	if (bpf_core_read(&net, sizeof(net), &sk->__sk_common.skc_net.net) || !net ||
+	    bpf_core_read(&netns, sizeof(netns), &net->ns.inum) || netns != c->open_netns)
 		return false;
-	if (BPF_CORE_READ(sk, sk_uid.val) != c->open_uid)
+	if (bpf_core_read(&uid, sizeof(uid), &sk->sk_uid.val) || uid != c->open_uid)
 		return false;
-	peer_of(sk, &family, &dport, daddr);
+	if (!peer_of(sk, &family, &dport, daddr))
+		return false;
 	if (family != c->open_family || dport != c->open_dport ||
 	    __builtin_memcmp(daddr, c->open_daddr, sizeof(daddr)))
 		return false;
 	// The local address is not chosen yet when the socket is opened.
 	if (all_zero(c->open_saddr, sizeof(c->open_saddr)))
 		return true;
-	local_of(sk, saddr);
-	return !__builtin_memcmp(saddr, c->open_saddr, sizeof(saddr));
+	return local_of(sk, saddr) && !__builtin_memcmp(saddr, c->open_saddr, sizeof(saddr));
 }
 
 // forget_tuple removes the index entry of a tuple, unless another connection
@@ -391,8 +418,9 @@ static __always_inline int open_conn(struct sock *sk, int oldstate)
 	c.cookie = bpf_get_socket_cookie(sk);
 	c.open_netns = BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
 	c.open_uid = BPF_CORE_READ(sk, sk_uid.val);
-	peer_of(sk, &c.open_family, &c.open_dport, c.open_daddr);
-	local_of(sk, c.open_saddr);
+	if (!peer_of(sk, &c.open_family, &c.open_dport, c.open_daddr) ||
+	    !local_of(sk, c.open_saddr))
+		return 0;	// nothing to bind the connection to
 	if (bpf_map_update_elem(&npd_conns, &key, &c, BPF_ANY)) {
 		count_lost();
 		return 0;
@@ -552,41 +580,56 @@ static __always_inline int parse_tcp(const unsigned char *l3, __u32 avail, struc
 	return PARSE_OK;
 }
 
-// bytes_from is how much of the packet lies at or after the offset start.
-static __always_inline __u32 bytes_from(struct sk_buff *skb, __u32 start)
+// head_len is the number of bytes in the linear part of the packet, counted
+// from skb->data: what a read of skb->data may touch.
+static __always_inline __u32 head_len(struct sk_buff *skb)
 {
 	__u32 len = BPF_CORE_READ(skb, len);
-	__u32 data = (__u32)(BPF_CORE_READ(skb, data) - BPF_CORE_READ(skb, head));
+	__u32 data_len = BPF_CORE_READ(skb, data_len);
 
-	return start >= data ? len - (start - data) : len + (data - start);
+	return len > data_len ? len - data_len : 0;
 }
 
-static __always_inline struct index *lookup_reply(const struct tuple *t)
+// bytes_from is how many bytes of the linear part lie at or after the offset
+// start, counted from skb->head. The linear part ends at skb->data plus its
+// length; behind it there is nothing a read may touch, and the subtraction
+// never goes below zero.
+static __always_inline __u32 bytes_from(struct sk_buff *skb, __u32 start)
 {
-	struct tuple r = { .sport = t->dport, .dport = t->sport, .family = t->family };
+	__u32 data = (__u32)(BPF_CORE_READ(skb, data) - BPF_CORE_READ(skb, head));
+	__u32 end = data + head_len(skb);
 
-	__builtin_memcpy(r.saddr, t->daddr, 16);
-	__builtin_memcpy(r.daddr, t->saddr, 16);
-	return bpf_map_lookup_elem(&npd_tuples, &r);
+	return start >= end ? 0 : end - start;
+}
+
+// lookup_reply looks the tuple of an arriving packet up as the answer to a SYN
+// of ours, and hands out the key it used.
+static __always_inline struct index *lookup_reply(const struct tuple *t, struct tuple *key)
+{
+	*key = (struct tuple){ .sport = t->dport, .dport = t->sport, .family = t->family };
+
+	__builtin_memcpy(key->saddr, t->daddr, 16);
+	__builtin_memcpy(key->daddr, t->saddr, 16);
+	return bpf_map_lookup_elem(&npd_tuples, key);
 }
 
 // index_conn is the connection an index entry stands for, if it still stands
-// for one: the entry must name a live connection of the socket it was made
-// for. A packet may carry a socket that is not ours at all (the sender's, when
-// it comes from another namespace); only our own socket is checked.
-static __always_inline struct conn *index_conn(const struct index *ix, struct sock *sk)
+// for one. Both tables can keep an entry of a connection whose end was missed,
+// so the socket the entry was made for is checked as well: when its memory
+// serves another connection, or is gone, the entry is dropped and nothing is
+// attributed to it.
+static __always_inline struct conn *index_conn(const struct tuple *key, const struct index *ix)
 {
-	__u64 key = ix->sk;
+	__u64 sk = ix->sk;
 	struct conn *c;
 
 	if (!ix->id)
 		return 0;	// two connections claim these addresses
-	c = bpf_map_lookup_elem(&npd_conns, &key);
-	if (!c || c->id != ix->id)
-		return 0;
-	if (sk && (__u64)sk == key && !same_socket(sk, c))
-		return 0;
-	return c;
+	c = bpf_map_lookup_elem(&npd_conns, &sk);
+	if (c && c->id == ix->id && same_socket((struct sock *)sk, c))
+		return c;
+	bpf_map_delete_elem(&npd_tuples, key);
+	return 0;
 }
 
 static __always_inline void emit_packet(__u32 kind, __u64 conn, const struct tuple *t,
@@ -612,6 +655,16 @@ static __always_inline void emit_packet(__u32 kind, __u64 conn, const struct tup
 // connections can claim the same addresses on different devices, in different
 // routing domains or in different namespaces; from then on the entry says so
 // and no packet is attributed to either of them.
+static __always_inline void mark_ambiguous(const struct tuple *t, __u64 other, __u64 mine)
+{
+	struct index none = { .id = 0, .sk = 0 };
+
+	if (other && other != mine)
+		emit_ambiguous(other);
+	emit_ambiguous(mine);
+	bpf_map_update_elem(&npd_tuples, t, &none, BPF_ANY);
+}
+
 static __always_inline void index_tuple(struct conn *c, struct sock *sk, const struct tuple *t)
 {
 	struct index *cur = bpf_map_lookup_elem(&npd_tuples, t);
@@ -620,18 +673,18 @@ static __always_inline void index_tuple(struct conn *c, struct sock *sk, const s
 	if (cur) {
 		if (cur->id == c->id)
 			return;
-		if (cur->id)
-			emit_ambiguous(cur->id);
-		emit_ambiguous(c->id);
-		{
-			struct index none = { .id = 0, .sk = 0 };
-
-			bpf_map_update_elem(&npd_tuples, t, &none, BPF_ANY);
-		}
+		mark_ambiguous(t, cur->id, c->id);
 		return;
 	}
-	if (bpf_map_update_elem(&npd_tuples, t, &v, BPF_NOEXIST))
-		count_lost();
+	if (bpf_map_update_elem(&npd_tuples, t, &v, BPF_NOEXIST) == 0)
+		return;
+	// Another CPU registered these addresses between the lookup and the
+	// insert, or the entry was removed in between. Either way two connections
+	// had them, so the state stays ambiguous and nothing is attributed.
+	cur = bpf_map_lookup_elem(&npd_tuples, t);
+	if (!cur)
+		count_lost();	// the table is full: the entry is not there at all
+	mark_ambiguous(t, cur ? cur->id : 0, c->id);
 }
 
 // remember_tuple makes the replies to a SYN recognisable, before and after a
@@ -700,11 +753,10 @@ SEC("tp_btf/netif_receive_skb")
 int BPF_PROG(npd_receive, struct sk_buff *skb)
 {
 	struct net_device *dev = skb->dev;
-	struct sock *sk = BPF_CORE_READ(skb, sk);
 	const unsigned char *l3 = skb->data;
-	struct tuple t = {};
+	struct tuple t = {}, key = {};
 	__be16 proto = BPF_CORE_READ(skb, protocol);
-	__u32 skip = 0, avail;
+	__u32 linear = head_len(skb), skip = 0, avail;
 	__u8 flags = 0, tag[4];
 	struct index *ix;
 	struct conn *c;
@@ -713,22 +765,23 @@ int BPF_PROG(npd_receive, struct sk_buff *skb)
 	if (dev->nd_net.net->ns.inum != own_netns)
 		return 0;
 	if (proto == bpf_htons(0x8100) || proto == bpf_htons(0x88a8)) {
+		if (linear < 4)
+			return 0;	// the tag is not in the linear part
 		skip = 4;
-		if (!bpf_probe_read_kernel(tag, sizeof(tag), l3 + 4) &&
+		if (linear >= 8 && !bpf_probe_read_kernel(tag, sizeof(tag), l3 + 4) &&
 		    ((tag[0] == 0x81 && tag[1] == 0x00) || (tag[0] == 0x88 && tag[1] == 0xa8)))
 			skip = 8;	// a second tag
 	}
-	avail = BPF_CORE_READ(skb, len);
-	avail = avail > skip ? avail - skip : 0;
+	avail = linear > skip ? linear - skip : 0;
 	rc = parse_tcp(l3 + skip, avail, &t, &flags);
 	if (rc == PARSE_UNSUPPORTED)
 		count_unparsed();
 	if (rc != PARSE_OK || !(flags & (FLAG_SYN | FLAG_RST)))
 		return 0;
-	ix = lookup_reply(&t);
+	ix = lookup_reply(&t, &key);
 	if (!ix)
 		return 0;
-	c = index_conn(ix, sk);
+	c = index_conn(&key, ix);
 	if (c)
 		emit_packet(EV_RX, c->id, &t, flags, dev->ifindex, 0, true);
 	return 0;
@@ -739,7 +792,7 @@ int BPF_PROG(npd_drop, struct sk_buff *skb, void *location, __u32 reason)
 {
 	__u32 word = reason >> 6, ifindex = 0, start;
 	struct net_device *dev;
-	struct tuple t = {};
+	struct tuple t = {}, key = {};
 	struct sock *sk;
 	struct index *ix;
 	struct conn *c;
@@ -779,14 +832,15 @@ int BPF_PROG(npd_drop, struct sk_buff *skb, void *location, __u32 reason)
 			return 0;
 		}
 	}
-	ix = lookup_reply(&t);
+	ix = lookup_reply(&t, &key);
 	ingress = ix != 0;	// the packet answers a SYN of ours
 	if (!ix) {
 		ix = bpf_map_lookup_elem(&npd_tuples, &t);
 		if (!ix)
 			return 0;
+		key = t;
 	}
-	c = index_conn(ix, sk);
+	c = index_conn(&key, ix);
 	if (c)
 		emit_packet(EV_DROP, c->id, &t, flags, ifindex, reason, ingress);
 	return 0;
