@@ -92,15 +92,21 @@ observation was complete.
 - Only connections of netpath-doctor itself, or of the processes you named, are
   reported. Packet contents and command lines are never read. What is followed
   is the process instance that was checked when the helper started: the kernel
-  checks its four UIDs again for every new connection, and nothing is reported
-  once the process is gone, its PID is reused or its credentials change (it
-  execs a set-uid program, for example).
+  checks its four UIDs and its start time again for every new connection, and
+  nothing is reported once the process is gone, its PID is reused or its
+  credentials change (it execs a set-uid program, for example).
+- Every connection is bound to the identity the kernel gives its socket, and to
+  its namespace, its owner and both of its addresses. When the kernel reuses
+  the memory of a socket for another connection, the old entry is dropped at
+  once: state changes, sent packets and dropped packets all check it.
 - TCP packets that cannot be read (a fragment that is not the first one, more
   than four IPv6 extension headers) are counted in `unparsed_packets`; like lost
   events they switch the "not seen" conclusions off. Software VLAN tags and up
   to four IPv6 extension headers are read.
-- When two connections use the same addresses (on different devices or in
-  different routing domains), an answer is attributed to neither.
+- When two connections claim the same addresses (on different devices, in
+  different routing domains or namespaces), the index says so and keeps saying
+  so; a third one does not get it back. Those connections carry `ambiguous` in
+  the report, and their "not seen" conclusions are switched off.
 - `--redact` covers all new fields.
 
 ## Overhead
@@ -202,6 +208,11 @@ Whenever something is missing, the normal diagnosis runs unchanged and
 - A fragment that is not the first one, and a TCP packet behind more than four
   IPv6 extension headers, cannot be read: they are counted in
   `unparsed_packets` and switch the "not seen" conclusions off.
+- Addresses that two connections claim are not attributed to either of them;
+  those connections carry `ambiguous`.
+- The process instance is compared with the start time of `/proc`, which the
+  kernel converts with 100 ticks per second; only amd64 and arm64 are
+  supported.
 - The outer packets of a tunnel are a different connection and are not linked to
   the inner one.
 - The drop reasons `PKT_TOO_BIG` and `IP_OUTNOROUTES` lead to a conclusion but
