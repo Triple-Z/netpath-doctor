@@ -166,7 +166,7 @@ func TestOnlyRootCanChange(t *testing.T) {
 	}{
 		{0, 0o755, true},
 		{0, 0o700, true},
-		{0, 0o775, false},  // group writable
+		{0, 0o775, false}, // group writable
 		{0, 0o757, false},
 		{0, fs.ModeSticky | 0o777, true}, // sticky: only the owner of an entry may replace it
 		{0, fs.ModeSticky | 0o775, true},

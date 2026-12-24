@@ -81,6 +81,24 @@ func TestReportEstablishedWithoutItsEvent(t *testing.T) {
 	}
 }
 
+// Two connections that claim the same addresses make an answer impossible to
+// tell apart, and what comes after the end of a connection belongs to another
+// one that reuses its number.
+func TestReportAmbiguousAndAfterClose(t *testing.T) {
+	amb := Event{Kind: KindAmbiguous, TS: 1002 * ms, Conn: 1}
+	f := one(t, capture(open(1, 7, server), amb, state(1, 2, StateClose, 0, 0, 1010)))
+	if !f.Ambiguous || Failed(f) {
+		t.Errorf("%+v", f)
+	}
+	// A late event must not change the connection any more.
+	late := state(1, 4, StateClose, 0, 0, 1100)
+	f = one(t, capture(open(1, 7, server), state(1, 2, StateClose, 0, 0, 1010),
+		late, packet(KindRX, 1, FlagSYN|FlagACK, 2)))
+	if f.Outcome != OutcomeAborted || f.ReplySeen || f.DurationMs != 10 {
+		t.Errorf("%+v", f)
+	}
+}
+
 // With events missing, a connection whose end was not seen is undecided.
 func TestReportUnknownWhenIncomplete(t *testing.T) {
 	c := capture(open(1, 7, server))

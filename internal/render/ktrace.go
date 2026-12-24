@@ -95,8 +95,11 @@ func flowItem(kt *model.KernelTrace, f model.KernelFlow, lang i18n.Lang) Item {
 	switch {
 	case f.SynSent > 0:
 		add(i18n.MsgKtraceSYN, i18n.Vars{"n": f.SynSent, "iface": f.EgressIface})
-	case f.Scope == ktrace.ModeProbe && ktrace.CanProveAbsence(kt, ktrace.FeatureDevicePath):
+	case f.Scope == ktrace.ModeProbe && !f.Ambiguous && ktrace.CanProveAbsence(kt, ktrace.FeatureDevicePath):
 		add(i18n.MsgKtraceNoSYN, nil)
+	}
+	if f.Ambiguous {
+		add(i18n.MsgKtraceAmbiguous, nil)
 	}
 	switch {
 	case f.Reset == ktrace.ResetReceived:

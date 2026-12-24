@@ -226,6 +226,7 @@ const (
 	MsgKtraceRetrans      MsgID = "ktrace.flow.retransmits"
 	MsgKtraceDrop         MsgID = "ktrace.flow.drop"
 	MsgKtraceOtherNetNS   MsgID = "ktrace.flow.other-netns"
+	MsgKtraceAmbiguous    MsgID = "ktrace.flow.ambiguous"
 	MsgKtraceNoIface      MsgID = "ktrace.no-iface"
 	MsgKtraceIfaceIndex   MsgID = "ktrace.iface-index"
 	MsgKtraceTUNEvidence  MsgID = "ktrace.tun-evidence"

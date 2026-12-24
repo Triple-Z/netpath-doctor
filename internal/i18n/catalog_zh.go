@@ -426,6 +426,7 @@ var zhCatalog = map[MsgID]string{
 	MsgKtraceRetrans:      "重传 {n} 次",
 	MsgKtraceDrop:         "本机丢弃 ×{n}：{reason}",
 	MsgKtraceOtherNetNS:   "其他网络命名空间",
+	MsgKtraceAmbiguous:    "有两条连接声明了相同地址：回包不再归因",
 	MsgKtraceNoIface:      "（无网卡信息）",
 	MsgKtraceIfaceIndex:   "网卡 #{n}",
 	MsgKtraceTUNEvidence:  "；内核证据一致：SYN 与 SYN-ACK 都经过 {iface}",

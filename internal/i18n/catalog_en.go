@@ -429,6 +429,7 @@ var enCatalog = map[MsgID]string{
 	MsgKtraceRetrans:      "{n} retransmits",
 	MsgKtraceDrop:         "dropped here ×{n}: {reason}",
 	MsgKtraceOtherNetNS:   "other network namespace",
+	MsgKtraceAmbiguous:    "two connections claim these addresses: answers are not attributed",
 	MsgKtraceNoIface:      "(no interface)",
 	MsgKtraceIfaceIndex:   "interface #{n}",
 	MsgKtraceTUNEvidence:  "; the kernel confirms it: both the SYN and the SYN-ACK went through {iface}",

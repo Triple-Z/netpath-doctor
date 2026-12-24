@@ -110,8 +110,15 @@ type flow struct {
 }
 
 func (f *flow) add(e *Event, ifname func(int) string) {
+	// The connection has ended: whatever comes now belongs to another one
+	// that reuses its number.
+	if f.closed != 0 && e.Kind != KindAmbiguous {
+		return
+	}
 	f.Retransmits = max(f.Retransmits, e.Retrans)
 	switch e.Kind {
+	case KindAmbiguous:
+		f.Ambiguous = true
 	case KindState:
 		// The source port is only chosen after SYN_SENT and gone again at
 		// CLOSE, so it comes from the handshake or from a packet.

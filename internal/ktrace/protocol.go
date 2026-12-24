@@ -124,6 +124,9 @@ const (
 	KindTX    = "tx"    // a SYN or RST was handed to a network device
 	KindRX    = "rx"    // a SYN-ACK or RST arrived on a network device
 	KindDrop  = "drop"  // the kernel dropped a packet of the connection
+	// KindAmbiguous says that two connections claim the addresses of this one,
+	// so an answer cannot be told apart any more.
+	KindAmbiguous = "ambiguous"
 )
 
 // Directions of a dropped packet.

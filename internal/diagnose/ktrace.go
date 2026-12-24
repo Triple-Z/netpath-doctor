@@ -88,7 +88,7 @@ func ktraceRules(r *model.Report, in Input) []model.Finding {
 		if f.Reset == ktrace.ResetReceived && !up {
 			add(level(model.SevWarn), "KTRACE_RST_RECEIVED", vars, i18n.FindingDetail("KTRACE_RST_RECEIVED"), "")
 		}
-		if !up && f.SynSent > 0 && !f.ReplySeen && f.Reset == "" && len(f.Drops) == 0 &&
+		if !up && f.SynSent > 0 && !f.ReplySeen && !f.Ambiguous && f.Reset == "" && len(f.Drops) == 0 &&
 			(f.Outcome == ktrace.OutcomeTimeout || f.Outcome == ktrace.OutcomeAborted) &&
 			ktrace.CanProveAbsence(kt, ktrace.FeatureTCPState, ktrace.FeatureDropReason, ktrace.FeatureDevicePath) {
 			add(level(model.SevWarn), "KTRACE_SYN_NO_REPLY", vars, i18n.FindingDetail("KTRACE_SYN_NO_REPLY"), "")

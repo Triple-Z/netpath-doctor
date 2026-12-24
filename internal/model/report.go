@@ -428,14 +428,17 @@ type KernelFlow struct {
 	DurationMs    float64 `json:"duration_ms"`
 	SynSent       int     `json:"syn_sent"`
 	Retransmits   int     `json:"retransmits"`
-	EgressIface string  `json:"egress_iface"`
-	ReplyIface  string  `json:"reply_iface"`
+	EgressIface   string  `json:"egress_iface"`
+	ReplyIface    string  `json:"reply_iface"`
 	// ReplySeen says that an answer arrived on a network device. ReplyIfIndex
 	// is that device; both stay when its name can no longer be resolved.
 	ReplySeen    bool `json:"reply_seen"`
 	ReplyIfIndex int  `json:"reply_ifindex,omitempty"`
-	Reset        string `json:"reset"` // received | sent
-	SameNetNS    bool   `json:"same_netns"`
+	// Ambiguous says that two connections claim the addresses of this one, so
+	// an answer could not be told apart: "not seen" proves nothing for it.
+	Ambiguous bool   `json:"ambiguous"`
+	Reset     string `json:"reset"` // received | sent
+	SameNetNS bool   `json:"same_netns"`
 
 	Drops []KernelDrop `json:"drops,omitempty"`
 }

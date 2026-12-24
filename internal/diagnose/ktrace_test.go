@@ -92,6 +92,9 @@ func TestKtraceRules(t *testing.T) {
 		{"no reply, packets that could not be read", func(r *model.Report, _ *model.KernelFlow) {
 			r.KernelTrace.UnparsedPackets = 3
 		}, ""},
+		{"no reply, but another connection claims the addresses", func(_ *model.Report, f *model.KernelFlow) {
+			f.Ambiguous = true
+		}, ""},
 		{"no reply, dropped for a reason that proves nothing", func(_ *model.Report, f *model.KernelFlow) {
 			f.Drops = []model.KernelDrop{{Reason: "TCP_OLD_ACK", Direction: ktrace.DirIngress, Count: 1}}
 		}, ""},

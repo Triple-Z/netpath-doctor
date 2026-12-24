@@ -91,4 +91,13 @@ func TestKtraceSectionReplyWithoutName(t *testing.T) {
 	if got := section(kt, "target", i18n.LangEN); !strings.Contains(got, "3 TCP packets could not be read") {
 		t.Errorf("got %q", got)
 	}
+	// An ambiguous flow neither claims that no SYN was sent nor that nothing
+	// came back.
+	kt.UnparsedPackets = 0
+	kt.Flows[0].ReplySeen, kt.Flows[0].ReplyIfIndex, kt.Flows[0].Ambiguous = false, 0, true
+	kt.Flows[0].SynSent = 0
+	if got := section(kt, "target", i18n.LangEN); strings.Contains(got, "no SYN reached") ||
+		!strings.Contains(got, "two connections claim these addresses") {
+		t.Errorf("got %q", got)
+	}
 }
