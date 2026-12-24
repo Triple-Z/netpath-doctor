@@ -31,6 +31,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: The main module has no dependency
+        shell: bash
+        run: |
+          test "$(go list -m all)" = github.com/Triple-Z/netpath-doctor
+          test ! -e go.sum
+
       - name: Vet
         run: go vet ./...
 

@@ -1,0 +1,54 @@
+# What the hooks cost. Timing sensitive, so every workload has a runner of its
+# own; the numbers are read by a person and never fail a build.
+name: eBPF overhead
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "ebpf/bpf/**"
+      - "ebpf/bench/**"
+      - "ebpf/internal/tracer/**"
+      - ".github/workflows/ebpf-bench.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ebpf-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: ebpf
+
+jobs:
+  bench:
+    name: ${{ matrix.workload }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        workload: [tcp, udp64, crr, crr-other]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ebpf/go.mod
+          cache-dependency-path: ebpf/go.sum
+      - run: |
+          export CGO_ENABLED=0
+          go build -trimpath -o bin/netpath-doctor-ebpf-$(go env GOARCH) ./cmd/netpath-doctor-ebpf
+          go build -trimpath -o bin/bench ./bench
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends iperf3 >/dev/null
+          grep -m1 'model name' /proc/cpuinfo || true
+          sudo ./bin/bench -rounds 10 -workloads ${{ matrix.workload }} >bench.jsonl
+          echo '--- samples'; cat bench.jsonl
