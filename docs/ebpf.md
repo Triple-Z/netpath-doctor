@@ -1,0 +1,186 @@
+English | [简体中文](ebpf.zh-CN.md)
+
+# Kernel trace with eBPF (optional, Linux)
+
+The normal probes tell you *that* a connection failed. With `--ebpf` the report
+also shows what the kernel did with it: which interface the SYN left through,
+whether an answer came back and on which interface, how often it was repeated,
+and whether this machine dropped a packet itself, and why.
+
+It is off by default and lives in a separate program, `netpath-doctor-ebpf`.
+Without `--ebpf` that program is never started and the report is the same as
+before.
+
+## Install
+
+Take `netpath-doctor-ebpf_<version>_linux_<arch>.tar.gz` from the **same
+release** as `netpath-doctor` and put it next to it:
+
+```sh
+tar -xzf netpath-doctor-ebpf_<version>_linux_<arch>.tar.gz netpath-doctor-ebpf
+sudo install -o root -g root -m 0755 netpath-doctor-ebpf /usr/local/bin/
+```
+
+`netpath-doctor` looks in its own directory only, never in `PATH`. Any other
+place needs `--ebpf-helper <path>`. From source: `make build-ebpf`.
+
+Loading eBPF programs needs `CAP_BPF` and `CAP_PERFMON`. There are two ways:
+
+**Grant them to the helper (recommended).** The probes keep running as you, with
+your proxy variables and your routing rules:
+
+```sh
+sudo setcap cap_bpf,cap_perfmon+ep /usr/local/bin/netpath-doctor-ebpf
+sudo setcap -r /usr/local/bin/netpath-doctor-ebpf     # undo
+```
+
+The capabilities have no effect on a file system mounted `nosuid`.
+
+This is a lasting change to your system, which is why netpath-doctor never makes
+it for you. Every local user who may execute the file can then use it, although
+only for processes of their own. To restrict it to one group:
+
+```sh
+sudo chown root:<group> /usr/local/bin/netpath-doctor-ebpf
+sudo chmod 0750 /usr/local/bin/netpath-doctor-ebpf    # then run setcap again
+```
+
+**Run everything with sudo.** `sudo` usually drops `HTTP_PROXY` and friends, and
+routing rules by user do not match any more, so you may be diagnosing a
+different path. As root, only a helper is started that belongs to root and that
+nobody else can write.
+
+## Use
+
+```sh
+netpath-doctor --ebpf github.com:22                 # why does this fail?
+netpath-doctor --ebpf --proc claude --watch 10s     # what does this process open?
+```
+
+`--watch` follows the new outgoing TCP connections of running processes for up
+to 60 seconds, including those that are too short-lived for a snapshot.
+
+| Finding | Meaning |
+| --- | --- |
+| `KTRACE_LOCAL_DROP` | this machine dropped the packet, with the kernel's reason (firewall rule, reverse path filter, traffic control, …) |
+| `KTRACE_SYN_NO_REPLY` | the SYN was handed to an interface and nothing came back: the problem is behind it |
+| `KTRACE_RST_RECEIVED` | the connection was refused, and on which interface the RST came in |
+| `KTRACE_TUN_HANDLED` | a program behind a TUN handles the connection. A proxy and an ordinary VPN look the same here |
+| `KTRACE_ROUTE_MISMATCH` | the SYN left through another interface than `ip route get` predicts |
+| `KTRACE_DST_REWRITTEN` | the destination was changed on this machine (NAT redirect or an eBPF connect hook) |
+| `PROC_CONN_FAILURES` | connections of the watched process that never came up |
+| `KTRACE_UNAVAILABLE` | the trace could not run, and why |
+
+The evidence explains the result of a probe and never overrules it. Conclusions
+of the kind "nothing came back" are only drawn when no event was lost and the
+observation was complete.
+
+## What it does to your system
+
+- It temporarily loads observation-only programs (`tp_btf`), which cannot drop,
+  change or redirect traffic. CI checks the program types and the kernel
+  functions they call.
+- Nothing is pinned. When the helper ends, however it ends, the kernel removes
+  the programs and their maps. Normal exit, Ctrl-C, SIGTERM and SIGKILL of either
+  program are tested.
+- The per-packet hooks are only active while the TCP probes of the target mode
+  run, usually well under a second and at most two timeouts. `--watch` uses the
+  socket state hook only.
+- Only connections of netpath-doctor itself, or of the processes you named, are
+  reported. Packet contents and command lines are never read.
+- `--redact` covers all new fields.
+
+## Overhead
+
+Measured during the feasibility study with a prototype that uses the same hooks:
+two network namespaces joined by a veth pair, change of the median throughput
+against no tracing, range over five CI runs.
+
+| Load | Hooks | amd64 | arm64 | CPU per unit (amd64 / arm64) |
+| --- | --- | --- | --- | --- |
+| Bulk TCP | all | −0.4% … −4.7% | −2.9% … −3.6% | +2.8…6.5% / +1.7…4.2% |
+| UDP, 64 bytes | all | −5.5% … −7.6% | −6.8% … −11.4% | +5.8…8.3% / +7.3…13.1% |
+| Short connections of other processes | all | −2.1% … −4.6% | −3.3% … −6.4% | +1.2…2.3% / +2.9…6.9% |
+| Short connections, followed | state only (`--watch`) | −5.9% … −7.1% | −8.3% … −9.2% | +8.0…15.6% / +11.0…14.6% |
+| Short connections, followed | all | −8.1% … −10.2% | −12.5% … −14.3% | +11.7…19.5% / +16.6…21.3% |
+
+With only the state hook, the change for bulk TCP and UDP was within the noise,
+which was mostly ±1% and at most 2.2%.
+
+Limits of these numbers: on a veth pair every packet passes both the sending and
+the receiving hook on one machine; physical network cards and multiple queues
+were not measured; the load is far above ordinary desktop use; the prototype
+reported two drop reasons, the released program all that indicate a drop.
+`ebpf/bench` repeats the measurement with the released program.
+
+The released program was measured the same way, once per load with ten rounds
+(GitHub runners with kernel 7.0, and a local arm64 virtual machine with 6.8). The
+amd64 loads ran on different CPU models. No event was lost, at up to about
+150,000 events per second.
+
+| Load | Mode | amd64 runner | arm64 runner | arm64 local | CPU per unit (same order) |
+| --- | --- | --- | --- | --- | --- |
+| Bulk TCP | target mode | +0.2% | −1.9% | −1.1% | +0.1% / +1.0% / +1.3% |
+| UDP, 64 bytes | target mode | −7.9% | −7.8% | −9.5% | +8.8% / +8.7% / +10.4% |
+| UDP, 64 bytes | `--watch` | +0.1% | +0.1% | −4.0% (unsteady) | 0.0% / +0.1% / +4.1% |
+| Short connections of other processes | target mode | −3.9% | −5.7% | −1.4% | +3.5% / +5.3% / +2.0% |
+| Short connections of other processes | `--watch` | −1.6% | −2.9% | −0.8% | −0.3% / +1.5% / +0.5% |
+| Short connections, followed | `--watch` | −0.9% | −6.6% | −3.5% | +12.1% / +17.5% / +21.3% |
+| Short connections, followed | target mode | −1.9% | −12.0% | −4.1% | +20.7% / +30.6% / +22.1% |
+
+The CPU figures include writing and reading the event stream, which the
+prototype measurement left out.
+
+## Where it works
+
+Supported: **Linux 6.1 and later on amd64 and arm64**, with BTF. Older kernels
+from 5.8 on may work in part and are not tested. What counts is what the kernel
+offers, not its version number.
+
+| Environment | State |
+| --- | --- |
+| 6.1 and current stable, amd64 and arm64 | every scenario tested in virtual machines |
+| 6.6, 6.12, 6.18 | loading and cleanup tested |
+| Ubuntu 22.04, 24.04, 26.04 (GitHub runners) | every scenario tested |
+| Kernel lockdown `integrity` | tested, works |
+| Kernel lockdown `confidentiality` | **does not work**: it forbids eBPF from reading kernel memory |
+| Inside a container | refused: process IDs would not match. Run it on the host |
+| WSL2 | **not tested**, probably refused like a container; the Windows side is never visible |
+| RHEL and its relatives, 5.x kernels with backports, SELinux in enforcing mode | **not tested** |
+| Docker's default seccomp profile | **not tested**, expected to be refused |
+| Real deployments of Tailscale, Cilium or mihomo | **not tested**: covered by equivalent setups with TUN devices, NAT and routing rules |
+
+Whenever something is missing, the normal diagnosis runs unchanged and
+`kernel_trace.reason_code` says why:
+
+`not_linux`, `helper_not_found`, `helper_untrusted`, `version_mismatch`,
+`no_permission`, `no_btf`, `kernel_unsupported`, `lockdown`, `pid_namespace`,
+`process_not_found`, `load_failed`, `timeout`, `helper_exited`.
+
+## Limits
+
+- TCP only: no QUIC / HTTP3, no DNS.
+- The kernel skips an eBPF program that interrupts itself on the same CPU. This
+  counts as a lost event. On the CI runners it happened about once in tens of
+  thousands of connections under full load; in small virtual machines with
+  kernel 7.3 up to 76 times during 255 connections, although all 205 of the
+  followed process were still recorded. The kernel does not say whose event was
+  skipped, so the conclusions of the kind "not seen" are switched off either way.
+- Outgoing connections only; processes started after `--watch` began are not
+  covered, and connections opened earlier only appear in the socket list.
+- Packets dropped by a network driver before the kernel builds its packet
+  structure (native XDP) are invisible.
+- The outer packets of a tunnel are a different connection and are not linked to
+  the inner one.
+- The drop reasons `PKT_TOO_BIG` and `IP_OUTNOROUTES` lead to a conclusion but
+  could not be provoked with a SYN, so they are not covered by a test. Drop
+  reasons that newer kernels add are listed in the JSON without a conclusion.
+
+## License
+
+The eBPF programs in `ebpf/bpf` are licensed `MIT OR GPL-2.0-only`, because the
+kernel only offers the functions they need to GPL-compatible programs. This
+applies to that directory only; everything else, including the rest of the
+helper, stays under the [license of the project](../LICENSE). The helper
+additionally contains `cilium/ebpf` (MIT) and `golang.org/x/sys` (BSD-3-Clause);
+see `ebpf/THIRD_PARTY_NOTICES`.

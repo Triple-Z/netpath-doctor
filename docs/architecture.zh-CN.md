@@ -23,10 +23,10 @@
 
 NetPath-Doctor 的目标：**把「进程 → 环境变量代理 → DNS → 路由 → 网卡 → TCP → 应用层首包 → TLS → HTTP/1.1 & HTTP/2 → WebSocket / SSE」这条链完整画出来，并指出在哪一层被劫持、冲突或吞掉。**
 
-### 非目标（v0.1）
+### 非目标
 
-- 不修改任何系统网络/代理设置（全部采集与探测都是只读的）
-- 不做 eBPF 内核态追踪（v0.2，接口已预留，见 §7）
+- 不修改任何系统网络/代理设置（全部采集与探测都是只读的；可选的 `--ebpf` 只增加观测，见 §7）
+- 不做常驻监控与全机流量统计
 - 不做 Windows 采集（应用层探测仍可用）
 - 不做自动修复，只给可执行的排查结论
 
@@ -82,15 +82,16 @@ internal/
   model/report.go           Report / Finding / Target / DNSResult / ... 全部结构体
   cli/cli.go                flag 解析、target 归一化、编排、进程模式
   platform/
-    platform.go             Collector 接口 + EBPFCollector(v0.2 扩展点)
+    platform.go             Collector 接口
     exec.go                 带超时的只读命令执行器
     collector_darwin.go     //go:build darwin
     collector_linux.go      //go:build linux
     collector_other.go      //go:build !darwin && !linux
-    ebpf_linux.go           //go:build linux   （v0.2 桩）
-    ebpf_other.go           //go:build !linux
+    ebpf.go                 可选 eBPF 辅助程序的客户端：查找、校验、启动、读取、停止（见 §7）
+    cookie_linux.go         //go:build linux   SO_COOKIE，把探针套接字与内核事件对应起来
     tunholder.go            TUNHolder：进程持有 TUN 设备的内核级证据
     tunholder_linux.go      //go:build linux   /proc/<pid>/fdinfo 扫描
+  ktrace/                   辅助程序协议、事件 → 连接的纯逻辑，仅标准库（见 §7）
   parse/
     netparse/               IP 分类(fake-ip/CGNAT/…)、代理环境、ps、lsof、路由语义
     darwinparse/            scutil --dns / scutil --proxy / route -n get / ifconfig / netstat -rn / dscacheutil
@@ -106,7 +107,13 @@ internal/
   i18n/                     零依赖中英双语目录、--lang / NETPATH_LANG / LANG 解析（见 §4.1）
   diagnose/rules.go         纯规则引擎（Report → Findings + Verdict）
   render/                   终端拓扑图 + JSON
+ebpf/                       独立 Go 模块：可选辅助程序 netpath-doctor-ebpf（见 §7）
+  bpf/                      eBPF 程序与已提交的编译产物，MIT OR GPL-2.0-only
+  cmd/netpath-doctor-ebpf/  参数校验与事件输出
+  internal/tracer/          加载、挂载、解码、失败归类
+  integration/  bench/  testkernel/
 docs/
+  ebpf.zh-CN.md             内核观测的使用说明（另有英文版）
   architecture.md           架构设计（英文）
   architecture.zh-CN.md     本文件
   assets/                   终端演示 SVG 与 VHS 录屏脚本
@@ -120,6 +127,7 @@ docs/
 netpath-doctor [flags] <domain | host:port | url>
 netpath-doctor --pid <pid>
 netpath-doctor --proc <name>
+netpath-doctor --ebpf --pid <pid> --watch <时长>
 ```
 
 | Flag | 说明 |
@@ -138,6 +146,8 @@ netpath-doctor --proc <name>
 | `--fakeip-range <cidr>` | 追加自定义 fake-IP 段（逗号分隔） |
 | `--max-ips <n>` | 追踪多少个解析结果，默认 2 |
 | `--pid` / `--proc` | 进程模式：列出该进程的全部套接字并分类 |
+| `--ebpf` / `--ebpf-helper <路径>` | 同时在内核中观测 TCP 探针，仅 Linux（见 §7） |
+| `--watch <d>` | 与 `--ebpf` 和 `--pid` / `--proc` 同用：观察新建连接，最长 60s（见 §7） |
 | `--redact` / `--share` | 分享安全输出：伪匿名化地址 / 用户名 / 家目录 / MAC / 私有主机名（见 §10） |
 | `--lang en\|zh` | 输出语言；缺省按 `NETPATH_LANG` → `LANG`/`LC_ALL` → 英文兜底（见 §4.1） |
 | `--version` | 版本号 |
@@ -376,33 +386,79 @@ TCP 之后读首包。**TCP 成功但无任何应用层数据 = `L7_SWALLOWED`**
 
 ---
 
-## 7. v0.2 扩展点：eBPF
+## 7. 内核观测：可选的 eBPF 辅助程序
 
-`internal/platform/platform.go` 已定义接口，`ebpf_linux.go` 提供 v0.1 桩（`Available() == false`，
-所有方法返回 `ErrEBPFNotImplemented`）。
+使用说明、开销与已测试环境见 [ebpf.zh-CN.md](ebpf.zh-CN.md)。
 
-```go
-type EBPFCollector interface {
-    Available() bool
-    Attach(ctx context.Context) error
-    Flows(ctx context.Context, pid int) ([]Flow, error)
-    Close() error
-}
-
-type Flow struct {
-    PID        int
-    LocalAddr  string
-    RemoteAddr string
-    Bytes      int64
-    RTT        time.Duration
-    Retrans    int
-}
+```
+netpath-doctor（你的用户）                  netpath-doctor-ebpf（CAP_BPF、CAP_PERFMON）
+  │  启动：-mode probe | watch                │
+  ├──────────────────────────────────────────►│ 检查环境、加载、挂载
+  │◄── ready {features} ──────────────────────┤
+  │  TCP 探针 / --watch 窗口                  │ 内核 ──ring buffer──► 事件
+  │◄── event … ───────────────────────────────┤
+  ├── 关闭 stdin ────────────────────────────►│ 卸载挂载点、取完缓冲区、统计丢失
+  │◄── summary {lost} ────────────────────────┤ 退出：内核回收全部对象
 ```
 
-**为什么 v0.1 不接**：引入 `cilium/ebpf` 会让二进制依赖内核头文件/BTF，
-破坏「`GOOS=linux go build ./...` 在任何机器上零错误」这一硬约束。
-接口先落盘，v0.2 可在不改动 Collector 契约与渲染器的前提下补上
-「哪个进程真的持有某条 fake-ip 连接」「每条流的 RTT 与重传」这类 socket 级归因。
+**为什么是第二个程序。** 直接引入 `cilium/ebpf` 会让所有用户失去零依赖；而让整个工具带
+特权运行，会诊断错环境：`sudo` 会丢掉代理变量，按用户生效的路由规则也不再匹配。拆开后
+探针仍以普通用户运行，主模块的 `require` 保持为空。编译产物已提交，构建不需要 clang 与
+内核头文件。
+
+**协议**（`internal/ktrace`）：每行一个 JSON 对象，带版本号，两边引用同一份定义。收到
+`ready` 之后探针才开始。
+
+**挂载点**，全部为 `tp_btf`：
+
+| tracepoint | 用途 | 目标模式 | `--watch` |
+| --- | --- | --- | --- |
+| `inet_sock_set_state` | 归属进程、结局、时长、重传数、套接字错误 | 是 | 是 |
+| `net_dev_start_xmit` | SYN 从哪张网卡发出 | 是 | 从不 |
+| `netif_receive_skb` | 回应从哪张网卡进来 | 是 | 从不 |
+| `kfree_skb` | 本机丢弃的数据包及原因 | 是 | 从不 |
+
+后三个可能对每个包触发，因此只在 TCP 探针运行期间存在，TLS 与 HTTP 开始前就已卸载。
+重传数与套接字错误在关闭时读取，不需要更多挂载点。
+
+容易出错的细节：
+
+- 只有 `CLOSE → SYN_SENT` 时才能确定归属进程，因为它发生在 `connect()` 内；之后的状态
+  变化可能在中断上下文里触发。此时源端口仍是 0，到 `CLOSE` 时又变回 0。
+- 内核会立即复用套接字内存。程序按连接编号，并在关闭时删除关联；内核地址从不离开内核。
+- 只有被跟踪进程打开的套接字才会登记，数据包也只与登记过的连接匹配，不会上报他人的流量。
+- 丢包原因的数值随内核版本变化，因此名称取自当前内核的 BTF。
+- 可行性实验中，逐事件唤醒读取端最多让短连接吞吐下降 55%。现在积累到 64 KiB 才唤醒，
+  读取端另外每 50 ms 轮询一次。
+- 探针套接字用 `SO_COOKIE` 识别，而不是地址与端口，因为透明代理可能改写后者。
+
+**规则。** 内核证据解释探针结果，不推翻它。能否使用“没看到”由 `ktrace.CanProveAbsence`
+统一判断：没有丢失事件、正常结束，且该结论依赖的挂载点全部生效。
+
+| Code | 条件 | 级别 |
+| --- | --- | --- |
+| `KTRACE_LOCAL_DROP` | 数据包被本机丢弃，且原因在 `dropHints` 中 | critical |
+| `KTRACE_SYN_NO_REPLY` | 已发出 SYN、无回应、无丢包，且“没看到”可作为证据 | warn |
+| `KTRACE_RST_RECEIVED` | 握手被 RST 终止 | warn |
+| `KTRACE_TUN_HANDLED` | SYN 与 SYN-ACK 经过同一 TUN；目标为 fake-IP 时并入 `TCP_ANSWERED_LOCALLY` | info |
+| `KTRACE_ROUTE_MISMATCH` | 实际网卡与 `ip route get` 的预测不同 | warn |
+| `KTRACE_DST_REWRITTEN` | 套接字或数据包的目标与拨号目标不同 | info |
+| `KTRACE_UNAVAILABLE` | 无法观测 | info |
+
+探针最终成功，或环境变量代理可用时，前三项降为 info。
+
+**降级。** `kernel_trace.status` 为 `ok`、`partial` 或 `unavailable`，并附 `reason_code`。
+任何原因都不影响退出码与其他结果：
+
+- 非 Linux、没有辅助程序、版本不符、权限不足、无 BTF、lockdown、容器内：`unavailable`。
+  这些条件在加载之前检查，因为加载失败时的报错会误导人；
+- 缺少某个挂载点：`partial`，只停用依赖它的规则；
+- 崩溃或卡住：`partial`，已看到的照常展示，但“没看到”不作为证据。
+
+**信任边界。** 辅助程序可能带文件权能，因此不接受过滤条件、目标文件或输出路径；它核对
+进程属主与真实用户是否一致，内核程序里还会再核对一次；并拒绝向终端输出。反过来，
+netpath-doctor 从不搜索 `PATH`，不传递环境变量，以 root 运行时只启动除 root 外无人能
+替换的文件。
 
 ---
 
@@ -436,7 +492,9 @@ Finding 结构：`Severity`（critical/warn/info/ok）+ `Code` + `Layer` + `Titl
 | http | `HTTP_OK` / `HTTP_AUTH_REQUIRED` / `HTTP_4XX` / `HTTP_5XX` / `HTTP_FAIL` / `HTTP_SKIPPED` / `HTTP_DIRECT_BLOCKED_PROXY_OK` | 见 §6.5、§6.8 |
 | ws | `WS_OK` / `WS_NOT_OFFERED` / `WS_FAIL` | 见 §6.6 |
 | sse | `SSE_OK` / `SSE_NOT_OFFERED` / `SSE_FAIL` | 见 §6.7 |
-| process | `PROC_TRAFFIC_FAKEIP` / `PROC_TRAFFIC_TAILSCALE` / `PROC_SPLIT_PATH` / `PROC_NO_SOCKETS` / `PROC_INSPECT_FAILED` | `--pid` / `--proc` 模式 |
+| ktrace | `KTRACE_LOCAL_DROP` / `KTRACE_SYN_NO_REPLY` / `KTRACE_RST_RECEIVED` / `KTRACE_TUN_HANDLED` / `KTRACE_ROUTE_MISMATCH` / `KTRACE_DST_REWRITTEN` / `KTRACE_UNAVAILABLE` | 仅 `--ebpf`，见 §7 |
+| process | `PROC_TRAFFIC_FAKEIP` / `PROC_TRAFFIC_TAILSCALE` / `PROC_SPLIT_PATH` / `PROC_NO_SOCKETS` / `PROC_INSPECT_FAILED` | `--pid` / `--proc` 模式；加 `--watch` 时，前三项同时统计窗口内的连接 |
+| process | `PROC_CONN_FAILURES` | 加 `--watch`：未能建立的连接，按目标汇总 |
 
 ### 路由语义（`netparse.IsTunnelHijackRoute`）
 
@@ -491,6 +549,9 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 进程模式（`--pid` / `--proc`）只输出 [1]–[4]：没有目标可追踪，
 再画十一个空 section 只会淹没套接字列表。
 
+加上 `--ebpf` 时，在 [8] TCP 之后（进程模式在 [4] 之后）多出一节「内核观测（eBPF）」；
+不加时输出不变。
+
 颜色：critical=红、warn=黄、ok=绿、dim=灰；`--no-color` 或非 TTY 时自动关闭。
 
 文案跟随 §4.1 的语言选择；section 标题与 finding 的 `title` / `detail` / `action`
@@ -504,7 +565,9 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 
 ## 10. 隐私与安全
 
-- **全程只读**：不写任何配置、不改路由、不改代理、不重启进程。
+- **默认全程只读**：不写任何配置、不改路由、不改代理、不重启进程。显式传 `--ebpf`
+  时，会临时加载仅用于观测的 eBPF 程序；它不丢弃、不改写、不重定向流量，辅助程序退出
+  后由内核自动卸载（见 §7）。
 - **不打印密钥**：`--json` 里不含任何 API Key、订阅链接或配置文件内容；
   进程命令行只截取 `ps` 原始输出中的 `comm`/`args`（可能包含配置文件路径，但不含内容）。
 - **探测目标可预期**：只对用户指定的目标做 TCP/TLS/HTTP/WS/SSE 探测；
@@ -563,11 +626,12 @@ BSD `netstat` 的 classful 缩写（`1` 表示 `1.0.0.0/8`、`128.0` 表示 `128
 | 双语 | 目录完整性（`en` / `zh` 键集合一致）、语言解析优先级、未知取值回落英文 |
 | 采集器 | 真机冒烟：所有方法必须在超时内返回；`ProcessSockets` 绝不能返回别的进程的套接字 |
 | Linux 信号 | `fdinfo` 扫描用伪造的 procfs 树做单测；另有无需改动 CI workflow 的实机验证：在 GitHub Actions 上（或显式设置 `NETPATH_DOCTOR_LIVE=1`）由非特权驱动进程通过免密 sudo 拉起特权辅助进程，后者必须把「由已知子进程持有的 TUN」判为 `high` / `proc-fdinfo`；驱动进程自己再去扫描一张 root 持有的 TUN，必须降级为启发式。真实 `--redact` 报告（文本与 JSON）不得包含运行器的主机名、用户名与地址 |
+| 内核观测 | 协议、规则、降级（用假辅助程序覆盖每种原因）与脱敏可在任意平台运行；目标文件重新编译比对，并检查程序类型与内核函数白名单；真实程序在网络命名空间中运行，覆盖托管运行器以及 6.1 与稳定版内核的虚拟机，含 amd64 与 arm64（`ebpf/integration`） |
 | 跨平台 | `GOOS=linux GOARCH=amd64|arm64`、`GOOS=darwin GOARCH=arm64|amd64`、`GOOS=windows` 均 `go build ./...` 零错误；`go test -race ./...` 全绿 |
 
 ---
 
-## 12. 已知限制（v0.1）
+## 12. 已知限制
 
 - 裸 UDP DNS 只做 A/AAAA，不做 TCP 回退（`TC` 位）与 DNSSEC 校验
 - DoH 只支持 GET（RFC 8484），不支持 POST

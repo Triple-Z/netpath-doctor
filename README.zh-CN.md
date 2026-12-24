@@ -39,8 +39,9 @@ Tailscale、Clash/Mihomo 的 fake-IP TUN、会 MITM TLS 的企业 VPN、shell �
 ## 核心特性
 
 - **单个静态二进制，零第三方依赖。** 只用 Go 标准库，`CGO_ENABLED=0` 构建，
-  无运行时资源文件。所有采集与探测都是只读的：不写配置、不改路由、不动代理
-  设置、不重启任何进程。
+  无运行时资源文件。默认运行全程只读：不写配置、不改路由、不动代理设置、不重启
+  任何进程。只有显式传 `--ebpf` 时，才会临时加载仅用于观测的 eBPF 程序；它不丢弃、
+  不改写、不重定向流量，辅助程序退出后由内核自动卸载。
 - **三路 DNS 对照。** 系统解析器（普通应用看到的结果）、对每个已配置 nameserver
   的裸 UDP/53 查询、以及 TLS 校验过的 DoH 参考答案——DoH 的传输层钉死到字面量
   IP，fake-IP TUN 无法伪造。三份答案放在一起，才能区分「resolver 配置问题」与
@@ -70,6 +71,11 @@ Tailscale、Clash/Mihomo 的 fake-IP TUN、会 MITM TLS 的企业 VPN、shell �
 - **TUN 吞端口的经典判定。** 对服务端先发言的端口（SSH、FTP、SMTP、IMAP、MySQL、
   PostgreSQL、Redis、MongoDB……）在握手后读取首包。TCP 成功但应用层沉默即
   `L7_SWALLOWED`；此外还会主动给出 `PORT_NONHTTP_ON_TUN` 预警，不必等超时。
+- **Linux 内核证据（可选）。** `--ebpf` 展示内核对连接做了什么：SYN 从哪张网卡
+  发出、有没有回应、从哪里回来，以及数据包是不是被本机丢掉、原因是什么。`--watch`
+  列出运行中进程新建的连接，短连接也不漏。需要 Linux 6.1+ 与
+  [单独安装的辅助程序](docs/ebpf.zh-CN.md)；没有安装或权限不足时，原有诊断照常进行，
+  并说明缺什么。
 - **双层隐私保护。** 代理 URL、Query 参数与进程启动参数里的凭据，在任何输出中
   都会被常驻抹除。`--redact`（别名 `--share`）在此之上把地址、用户名、家目录、
   MAC 与私有主机名（split-DNS、搜索域、`NO_PROXY`、代理地址）替换成报告内一致
@@ -91,6 +97,10 @@ Tailscale、Clash/Mihomo 的 fake-IP TUN、会 MITM TLS 的企业 VPN、shell �
 tar -xzf netpath-doctor_<version>_<os>_<arch>.tar.gz
 install -m 0755 netpath-doctor ~/.local/bin/netpath-doctor
 ```
+
+Linux 上可选的 eBPF 辅助程序单独打包为
+`netpath-doctor-ebpf_<version>_linux_<arch>.tar.gz`，安装与授权见
+[docs/ebpf.zh-CN.md](docs/ebpf.zh-CN.md)。
 
 ### go install
 
@@ -118,13 +128,14 @@ netpath-doctor http://example.com       # 明文 HTTP 链路
 netpath-doctor github.com:22            # 非 HTTP 端口被 fake-IP TUN 吞掉
 netpath-doctor --json api.openai.com    # 机器可读报告
 netpath-doctor --proc opencode          # 列出该进程的全部套接字并分类
+netpath-doctor --ebpf github.com:22     # Linux：内核对这条连接做了什么？
 ```
 
 完整参数见 `netpath-doctor -h`：`--port`、`--path`、`--timeout`、
 `--ws` / `--ws-path`、`--sse` / `--sse-path` / `--sse-hold`、
 `--doh` / `--no-doh`、`--no-udp`、`--no-http`、`--tls` / `--no-tls`、
 `--insecure`、`--fakeip-range`、`--max-ips`、`--no-color`、`--lang`、
-`--redact` / `--share`、`--version`。
+`--redact` / `--share`、`--ebpf` / `--ebpf-helper` / `--watch`、`--version`。
 
 ## 真实场景
 
@@ -161,6 +172,17 @@ netpath-doctor --proc claude
 回环），并标出分流不一致（`PROC_SPLIT_PATH`）与 fake-IP 流量
 （`PROC_TRAFFIC_FAKEIP`），无需追踪目标。
 
+**SYN 到底被谁吞了（Linux）**
+
+```sh
+netpath-doctor --ebpf github.com:22
+netpath-doctor --ebpf --proc claude --watch 10s
+```
+
+无论是本机防火墙规则、VPN 还是远端的问题，表面上都只是超时。有了内核证据，就能区分
+`KTRACE_LOCAL_DROP`（被本机丢弃，并给出原因）与 `KTRACE_SYN_NO_REPLY`（已从某张网卡
+发出，但没有回应）。
+
 **切换语言与安全分享**
 
 ```sh
@@ -181,7 +203,7 @@ netpath-doctor --json --redact api.openai.com      # 同上，喂给 Agent
 | 平台 | 采集层 | 应用层探针 |
 | --- | --- | --- |
 | macOS | 完整：`scutil`、`route`、`ifconfig`、`netstat`、`lsof`、`dscacheutil`、`networksetup`、`ps` | 完整 |
-| Linux | 路由与网卡：`ip route`、`ip rule`、`resolvectl`、sysfs、`ss`、`/proc`、`ps`；TUN 归属读 `/proc/<pid>/fdinfo`；内核 `TCP_INFO` 的 RTT 与重传 | 完整 |
+| Linux | 路由与网卡：`ip route`、`ip rule`、`resolvectl`、sysfs、`ss`、`/proc`、`ps`；TUN 归属读 `/proc/<pid>/fdinfo`；内核 `TCP_INFO` 的 RTT 与重传；可选 eBPF 观测（6.1+，`amd64` / `arm64`） | 完整 |
 | 其它 | 返回明确的 unsupported 错误 | 完整 |
 
 在不受支持的平台上，OS 采集会给出明确错误，而 DNS / TCP / TLS / HTTP / WebSocket /
@@ -193,15 +215,13 @@ macOS 没有可通过标准库读取的每套接字 RTT，因此该平台上 `rt
 ## 文档
 
 - [架构设计（简体中文）](docs/architecture.zh-CN.md) · [Architecture (English)](docs/architecture.md)
+- [用 eBPF 做内核观测](docs/ebpf.zh-CN.md)：安装、权限、开销与已测试环境
 - [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 - [终端演示资源](docs/assets)
 
 ## Roadmap
 
-- **v0.2 —— Linux eBPF socket 归因。** 哪个进程真的持有某条 fake-IP 连接，以及
-  **已经消失的**连接的每条流 RTT 与重传。eBPF **不**需要的那两件事已在 v0.1.2 落地：
-  TUN 归属读 `/proc/<pid>/fdinfo`，仍然存活连接的 RTT 与重传读 `TCP_INFO`。
-  接口已在 `internal/platform` 预留。
+- **更多内核证据。** DNS 查询的真实去向，以及其他软件已挂载的 eBPF 程序盘点。
 - **`--preset ai`。** 一条命令跑完整个 AI 工具链矩阵（Anthropic、OpenAI、GitHub、
   npm、PyPI、MCP 端点），输出单张通过/失败表。
 - **Windows TUN 采集器。** 基于 WFP 的网卡与路由采集，让同一份报告在 Windows 上
@@ -210,4 +230,5 @@ macOS 没有可通过标准库读取的每套接字 RTT，因此该平台上 `rt
 ## License
 
 [MITNC —— MIT + NO CLAUDE License](LICENSE)。可自由使用、修改与再分发，附一条
-除外条款，具体以 `LICENSE` 文件为准。
+除外条款，具体以 `LICENSE` 文件为准。仅 `ebpf/bpf` 目录里的 eBPF 程序采用
+[`MIT OR GPL-2.0-only`](ebpf/bpf/LICENSE)。
