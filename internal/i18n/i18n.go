@@ -121,7 +121,7 @@ func IDs(lang Lang) []MsgID {
 
 // ---------------------------------------------------------- finding messages
 
-// FindingCodes lists every diagnosis rule code the engine can emit: the 51
+// FindingCodes lists every diagnosis rule code the engine can emit: the 59
 // literal codes plus the 6 TLS_* / TLS_VIA_PROXY_* codes that
 // diagnose.tlsOutcomeFindings generates dynamically.
 var FindingCodes = []string{
@@ -155,6 +155,14 @@ var FindingCodes = []string{
 	"TCP_FAIL",
 	"TCP_ANSWERED_LOCALLY",
 	"TCP_VIA_ENV_PROXY",
+	// kernel trace (--ebpf)
+	"KTRACE_LOCAL_DROP",
+	"KTRACE_SYN_NO_REPLY",
+	"KTRACE_RST_RECEIVED",
+	"KTRACE_TUN_HANDLED",
+	"KTRACE_ROUTE_MISMATCH",
+	"KTRACE_DST_REWRITTEN",
+	"KTRACE_UNAVAILABLE",
 	// banner / l7
 	"L7_BANNER_SKIPPED",
 	"L7_BANNER_OK",
@@ -192,6 +200,7 @@ var FindingCodes = []string{
 	"PROC_TRAFFIC_FAKEIP",
 	"PROC_TRAFFIC_TAILSCALE",
 	"PROC_SPLIT_PATH",
+	"PROC_CONN_FAILURES",
 }
 
 // FindingTitle is the message ID of a rule's one-line title.
@@ -202,3 +211,12 @@ func FindingDetail(code string) MsgID { return MsgID("finding." + code + ".detai
 
 // FindingAction is the message ID of a rule's suggested next step.
 func FindingAction(code string) MsgID { return MsgID("finding." + code + ".action") }
+
+// KernelTraceReason explains a reason code of the kernel trace.
+func KernelTraceReason(code string) MsgID { return MsgID("ktrace.reason." + code) }
+
+// KernelTraceHint is the suggested next step for a reason code.
+func KernelTraceHint(code string) MsgID { return MsgID("ktrace.hint." + code) }
+
+// KernelTraceOutcome names the outcome of a connection.
+func KernelTraceOutcome(outcome string) MsgID { return MsgID("ktrace.outcome." + outcome) }
