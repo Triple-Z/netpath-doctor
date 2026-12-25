@@ -127,6 +127,15 @@ observation was complete.
   Those connections carry `ambiguous` in the report, and nothing recorded for
   them is used as evidence: not "not seen", and not a reply, a reset or a drop
   either.
+- Should that record ever be full, no connection gets an address alone any
+  more: an ambiguity could not be remembered, so every new connection is marked
+  and the trace counts a loss. The same happens to a connection that starts
+  while the entry of its socket is already committed for removal.
+- The entry of a connection is removed in two steps, claimed and then
+  committed, because a delete looks the current element up by key. A connection
+  that starts on the same socket may take a claimed entry over, and nothing
+  takes a committed one over, so an older removal never deletes the entry of a
+  newer connection.
 - `--redact` covers all new fields.
 
 ## Overhead
@@ -238,6 +247,9 @@ Whenever something is missing, the normal diagnosis runs unchanged and
 - A packet is not attributed to a connection that is over, even when its end
   was not seen and its entry is still there: a socket in state `CLOSE` or
   already released by its file attributes nothing.
+- A connection that cannot be followed counts as a lost event, so the report
+  concludes nothing from its absence: it does not claim that no SYN reached an
+  interface, and it does not report a missing answer.
 - The process instance is compared with the start time of `/proc`, which the
   kernel converts with 100 ticks per second; only amd64 and arm64 are
   supported. The 10 ms granularity means that a reuse within one tick can still

@@ -517,6 +517,16 @@ Details that are easy to get wrong:
   gone, or whose socket is another one, is dropped and attributes nothing. A
   registration that loses to another CPU, or a full index, makes the addresses
   ambiguous like a second owner.
+- The entry of a connection is removed in two steps, because a delete looks
+  the current element up by key: it is claimed first, and committed before the
+  delete. A connection that starts on the same socket takes a claimed entry
+  over on the element itself, and nothing takes a committed one over, so an
+  older removal can never delete the entry of a newer connection. A connection
+  that cannot be followed counts as a lost event, and the report then concludes
+  nothing from its absence.
+- Should the record of the addresses claimed twice be full, an ambiguity could
+  not be remembered; from then on no connection gets an address alone, and
+  every new connection is marked and counted as a loss.
 - Identity alone does not prove that a connection is still there: a socket that
   was closed keeps its cookie, its addresses and its owner, and its object can
   outlive the connection, because the kernel detaches it from its tables before
@@ -764,7 +774,7 @@ report.
 | Bilingual | catalogue completeness (identical key sets for `en` / `zh`), language resolution precedence, unknown values falling back to English |
 | Collectors | live smoke tests: every method must return within its timeout; `ProcessSockets` must never return another process's sockets |
 | Linux signals | a fake procfs tree for the `fdinfo` scan, plus a live verification that needs no CI workflow change: on GitHub Actions (or with `NETPATH_DOCTOR_LIVE=1`) an unprivileged driver runs a privileged helper through passwordless sudo, which must attribute a TUN held by a known child process with `high` / `proc-fdinfo`; the driver itself then scans a root-owned TUN and must degrade to the heuristic. A real `--redact` report (text and JSON) must not contain the runner's host name, user name or addresses |
-| Kernel trace | protocol, rules, degradation (a fake helper for every reason) and redaction run on any platform; the object is recompiled and compared, its program types and helper functions are checked; the programs themselves are compiled against a fake kernel and driven through the timings that decide attribution — a closed but readable socket, unreadable socket memory, a reader during the publication of an ambiguity, an ambiguity published inside the helper that removes an entry, and a new owner that registers while an entry is being removed (`ebpf/bpf/stub`, run by `go test ./bpf/`); the real programs run in network namespaces on hosted runners and in virtual machines with 6.1 and stable kernels, on amd64 and arm64 (`ebpf/integration`) |
+| Kernel trace | protocol, rules, degradation (a fake helper for every reason) and redaction run on any platform; the object is recompiled and compared, its program types and helper functions are checked; the programs themselves are compiled against a fake kernel and driven through the timings that decide attribution — a closed but readable socket, unreadable socket memory, a reader during the publication of an ambiguity, an ambiguity published inside the helper that removes an entry, a new owner that registers while an entry is being removed, a connection that starts on the same socket before and after a removal is committed, and a full record of ambiguous addresses (`ebpf/bpf/stub`, run by `go test ./bpf/`); the real programs run in network namespaces on hosted runners and in virtual machines with 6.1 and stable kernels, on amd64 and arm64 (`ebpf/integration`) |
 | Cross-platform | `go build ./...` clean for `GOOS=linux GOARCH=amd64|arm64`, `GOOS=darwin GOARCH=arm64|amd64` and `GOOS=windows`; `go test -race ./...` green |
 
 ---
