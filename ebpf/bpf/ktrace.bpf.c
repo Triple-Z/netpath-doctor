@@ -24,6 +24,7 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define NPD_SOCKET_LIFECYCLE 1
 #define NPD_REVALIDATE 1
 #define NPD_AMBIGUOUS_STATE 1
+#define NPD_GUARD 1
 
 // Only the kernel fields that are read, relocated through CO-RE.
 #define CORE __attribute__((preserve_access_index))
@@ -136,6 +137,15 @@ struct conn {
 // connection.
 #define INDEX_DELETING (~0ULL)
 
+// An entry of the connection table is removed in two steps, because a delete
+// looks the current element up by key: CONN_CLAIMED is the claim of a CPU
+// that is removing it, and a connection that starts on the same socket may
+// still take it over; CONN_REMOVING is that CPU's commitment, after which
+// nothing takes the entry over and the delete that follows removes this
+// element and no other.
+#define CONN_CLAIMED  (~0ULL)
+#define CONN_REMOVING (~0ULL - 1)
+
 struct index {
 	__u64 id;
 	__u64 sk;
@@ -199,6 +209,16 @@ struct {
 	__type(value, __u64);
 } npd_ambiguous SEC(".maps");
 
+// Set once the record of the ambiguous addresses could not be written: from
+// then on no connection gets an address alone, because an ambiguity could no
+// longer be remembered.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} npd_guard SEC(".maps");
+
 volatile const __u32 own_netns;		// network namespace of the helper
 volatile const __u32 only_uid;		// ignored when any_uid is set
 volatile const bool any_uid;
@@ -222,6 +242,32 @@ static __always_inline void count_unparsed(void)
 
 	if (n)
 		(*n)++;
+}
+
+// unrecorded remembers that an ambiguity could not be written down, and
+// is_unrecorded reports it: a registration must then not take an address
+// alone, because a second claim could not be noticed any more.
+static __always_inline void unrecorded(void)
+{
+	__u32 k = 0;
+	__u64 v = 1;
+
+	bpf_map_update_elem(&npd_guard, &k, &v, BPF_ANY);
+}
+
+static __always_inline bool is_unrecorded(void)
+{
+	__u32 k = 0;
+	__u64 *v = bpf_map_lookup_elem(&npd_guard, &k);
+
+	return v && *v;
+}
+
+// conn_going reports that the entry of a connection is being removed: it
+// names no connection any more, so nothing is attributed to it.
+static __always_inline bool conn_going(struct conn *c)
+{
+	return c->id == CONN_CLAIMED || c->id == CONN_REMOVING;
 }
 
 static __always_inline struct event *reserve(__u32 kind, __u64 conn)
@@ -388,7 +434,7 @@ static __always_inline void drop_entry(const struct tuple *t, __u64 id)
 {
 	struct index *cur = bpf_map_lookup_elem(&npd_tuples, t);
 
-	if (!cur || cur->id != id || id == INDEX_DELETING)
+	if (!cur || cur->id != id || id == INDEX_DELETING || id == CONN_REMOVING)
 		return;	// it is not the entry of this connection, or it is claimed already
 	if (__sync_val_compare_and_swap(&cur->id, id, INDEX_DELETING) != id)
 		return;	// somebody else claimed it, or it is already gone
@@ -407,16 +453,36 @@ static __always_inline void forget_tuple(const struct tuple *t, __u64 id)
 // The kernel skips a program that interrupts itself on the same CPU, so the end
 // of a connection can be missed. A socket that starts a new life then still has
 // the old entry, which must not be mistaken for its own.
+// drop_conn removes the entry of a connection. An older CPU that is on its
+// way to remove an entry must not remove the entry of a connection that
+// started on the same socket in the meantime, and a delete cannot say which
+// element it removes: the entry is therefore claimed first, and committed
+// before the delete. A connection that starts may take a claimed entry over;
+// nothing takes a committed one over, so the delete removes this element and
+// no other.
+static __always_inline void drop_conn(__u64 key, struct conn *c)
+{
+	struct tuple wire = c->wire, sock = c->sock;
+	__u64 id = c->id;
+
+	if (conn_going(c))
+		return;	// somebody else is removing it
+	if (__sync_val_compare_and_swap(&c->id, id, CONN_CLAIMED) != id)
+		return;	// a newer connection took it over
+	forget_tuple(&wire, id);
+	forget_tuple(&sock, id);
+	if (__sync_val_compare_and_swap(&c->id, CONN_CLAIMED, CONN_REMOVING) != CONN_CLAIMED)
+		return;	// a newer connection took it over meanwhile
+	bpf_map_delete_elem(&npd_conns, &key);
+}
+
 static __always_inline void forget(struct sock *sk)
 {
 	__u64 key = (__u64)sk;
 	struct conn *c = bpf_map_lookup_elem(&npd_conns, &key);
 
-	if (c) {
-		forget_tuple(&c->wire, c->id);
-		forget_tuple(&c->sock, c->id);
-	}
-	bpf_map_delete_elem(&npd_conns, &key);
+	if (c)
+		drop_conn(key, c);
 }
 
 // start_ns is the start time of the process the task belongs to. Only the
@@ -485,7 +551,7 @@ static __always_inline int open_conn(struct sock *sk, int oldstate)
 	}
 	// The socket memory may be that of a connection whose end was missed.
 	old = bpf_map_lookup_elem(&npd_conns, &key);
-	if (old) {
+	if (old && !conn_going(old)) {
 		forget_tuple(&old->wire, old->id);
 		forget_tuple(&old->sock, old->id);
 	}
@@ -497,7 +563,22 @@ static __always_inline int open_conn(struct sock *sk, int oldstate)
 	if (!peer_of(sk, &c.open_family, &c.open_dport, c.open_daddr) ||
 	    !local_of(sk, c.open_saddr))
 		return 0;	// nothing to bind the connection to
-	if (bpf_map_update_elem(&npd_conns, &key, &c, BPF_ANY)) {
+	// The entry is taken over on the element itself, never replaced: an
+	// update by key would make an older CPU that is removing the entry remove
+	// this one.
+	if (old) {
+		__u64 was = old->id;
+
+		if (was == CONN_REMOVING) {
+			count_lost();	// the entry is on its way out for good
+			return 0;
+		}
+		if (__sync_val_compare_and_swap(&old->id, was, c.id) != was) {
+			count_lost();	// somebody else changed it
+			return 0;
+		}
+		*old = c;
+	} else if (bpf_map_update_elem(&npd_conns, &key, &c, BPF_NOEXIST)) {
 		count_lost();
 		return 0;
 	}
@@ -531,7 +612,7 @@ int BPF_PROG(npd_state, struct sock *sk, int oldstate, int newstate)
 	if (newstate != TCP_SYN_RECV && newstate != TCP_ESTABLISHED && newstate != TCP_CLOSE)
 		return 0;
 	c = bpf_map_lookup_elem(&npd_conns, &key);
-	if (!c)
+	if (!c || conn_going(c))
 		return 0;
 	// The entry may belong to a connection whose end was missed and whose
 	// memory now serves another one.
@@ -569,11 +650,8 @@ int BPF_PROG(npd_state, struct sock *sk, int oldstate, int newstate)
 		__builtin_memcpy(e->daddr, daddr, sizeof(e->daddr));
 		submit(e);
 	}
-	if (newstate == TCP_CLOSE) {
-		forget_tuple(&c->wire, c->id);
-		forget_tuple(&c->sock, c->id);
-		bpf_map_delete_elem(&npd_conns, &key);
-	}
+	if (newstate == TCP_CLOSE)
+		drop_conn(key, c);
 	return 0;
 }
 
@@ -746,8 +824,10 @@ static __always_inline void mark_ambiguous(const struct tuple *t, __u64 other, _
 	struct index *cur;
 	__u64 first = other;
 
-	if (bpf_map_update_elem(&npd_ambiguous, t, &first, BPF_ANY))
-		count_lost();	// the record is full; the entry below still says so
+	if (bpf_map_update_elem(&npd_ambiguous, t, &first, BPF_ANY)) {
+		count_lost();
+		unrecorded();	// this ambiguity cannot be remembered
+	}
 	cur = bpf_map_lookup_elem(&npd_tuples, t);
 	if (cur && cur->id && cur->id != INDEX_DELETING)
 		__sync_val_compare_and_swap(&cur->id, cur->id, 0);
@@ -771,6 +851,13 @@ static __always_inline void index_tuple(struct conn *c, struct sock *sk, const s
 		mark_ambiguous(t, 0, c->id);
 		return;
 	}
+	// Once an ambiguity could not be remembered, no connection gets an
+	// address alone: this one is told so, and nothing else is touched.
+	if (is_unrecorded()) {
+		count_lost();
+		emit_ambiguous(c->id);
+		return;
+	}
 	cur = bpf_map_lookup_elem(&npd_tuples, t);
 	if (cur) {
 		if (cur->id == c->id)
@@ -781,9 +868,9 @@ static __always_inline void index_tuple(struct conn *c, struct sock *sk, const s
 		return;
 	}
 	if (bpf_map_update_elem(&npd_tuples, t, &v, BPF_NOEXIST) == 0) {
-		// Another CPU may have recorded these addresses while this one was
-		// registering: then nobody has them.
-		if (bpf_map_lookup_elem(&npd_ambiguous, t))
+		// Another CPU may have recorded these addresses, or lost an
+		// ambiguity, while this one was registering: then nobody has them.
+		if (bpf_map_lookup_elem(&npd_ambiguous, t) || is_unrecorded())
 			mark_ambiguous(t, 0, c->id);
 		return;
 	}
@@ -837,7 +924,7 @@ int BPF_PROG(npd_xmit, struct sk_buff *skb, struct net_device *dev)
 	if (!sk)
 		return 0;
 	c = bpf_map_lookup_elem(&npd_conns, &key);
-	if (!c || dev->nd_net.net->ns.inum != own_netns)
+	if (!c || conn_going(c) || dev->nd_net.net->ns.inum != own_netns)
 		return 0;
 	start = BPF_CORE_READ(skb, network_header);
 	rc = parse_tcp(skb->head + start, bytes_from(skb, start), &t, &flags);
@@ -933,7 +1020,7 @@ int BPF_PROG(npd_drop, struct sk_buff *skb, void *location, __u32 reason)
 		__u64 key = (__u64)sk;
 
 		c = bpf_map_lookup_elem(&npd_conns, &key);
-		if (c) {
+		if (c && !conn_going(c)) {
 			if (!same_socket(sk, c)) {
 				forget(sk);	// the memory serves another connection
 				return 0;

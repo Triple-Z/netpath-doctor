@@ -82,6 +82,7 @@ const (
 	KtraceMapNpdAmbiguous = "npd_ambiguous"
 	KtraceMapNpdConns     = "npd_conns"
 	KtraceMapNpdEvents    = "npd_events"
+	KtraceMapNpdGuard     = "npd_guard"
 	KtraceMapNpdLost      = "npd_lost"
 	KtraceMapNpdPids      = "npd_pids"
 	KtraceMapNpdTuples    = "npd_tuples"
@@ -154,6 +155,7 @@ type KtraceMapSpecs struct {
 	NpdAmbiguous *ebpf.MapSpec `ebpf:"npd_ambiguous"`
 	NpdConns     *ebpf.MapSpec `ebpf:"npd_conns"`
 	NpdEvents    *ebpf.MapSpec `ebpf:"npd_events"`
+	NpdGuard     *ebpf.MapSpec `ebpf:"npd_guard"`
 	NpdLost      *ebpf.MapSpec `ebpf:"npd_lost"`
 	NpdPids      *ebpf.MapSpec `ebpf:"npd_pids"`
 	NpdTuples    *ebpf.MapSpec `ebpf:"npd_tuples"`
@@ -196,6 +198,7 @@ type KtraceMaps struct {
 	NpdAmbiguous *ebpf.Map `ebpf:"npd_ambiguous"`
 	NpdConns     *ebpf.Map `ebpf:"npd_conns"`
 	NpdEvents    *ebpf.Map `ebpf:"npd_events"`
+	NpdGuard     *ebpf.Map `ebpf:"npd_guard"`
 	NpdLost      *ebpf.Map `ebpf:"npd_lost"`
 	NpdPids      *ebpf.Map `ebpf:"npd_pids"`
 	NpdTuples    *ebpf.Map `ebpf:"npd_tuples"`
@@ -207,6 +210,7 @@ func (m *KtraceMaps) Close() error {
 		m.NpdAmbiguous,
 		m.NpdConns,
 		m.NpdEvents,
+		m.NpdGuard,
 		m.NpdLost,
 		m.NpdPids,
 		m.NpdTuples,
