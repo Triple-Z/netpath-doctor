@@ -148,6 +148,16 @@ static struct tuple tuple_key(__u16 port)
 	return t;
 }
 
+static int events_of_kind_from(int from, __u32 kind)
+{
+	int n = 0;
+
+	for (int i = from; i < nemitted; i++)
+		if (emitted[i].kind == kind)
+			n++;
+	return n;
+}
+
 static int events_of_kind(__u32 kind)
 {
 	int n = 0;
@@ -189,6 +199,8 @@ static void check(const char *what, bool ok, const char *detail)
 	if (!ok)
 		failures++;
 }
+
+static void dump_events(const char *path);
 
 /* A live connection attributes the answer. */
 static void scenario_control(void)
@@ -493,6 +505,146 @@ static void scenario_record_full(void)
 }
 #endif
 
+/* A new connection registers on the same socket while a cleanup removes the
+ * entry of the connection table by key. */
+static bool new_connection_at_conns_delete;
+
+static void register_at_conns_delete(void *map, const void *key)
+{
+	(void)key;
+	if (!new_connection_at_conns_delete || map != (void *)&npd_conns)
+		return;
+	new_connection_at_conns_delete = false;
+	npd_state(&sk, 7, 2); /* CLOSE -> SYN_SENT: a new connection on this socket */
+}
+
+/* A cleanup that found the entry of a connection stale removes it by key; a
+ * new connection registers on the same socket in between. The connection that
+ * registered meanwhile must still be followed. */
+static void scenario_conns_delete_new_connection(void)
+{
+	__u64 sk_key = (__u64)&sk;
+	struct conn *c;
+	int mark;
+
+	nemitted = npool = 0;
+	open_connection(&sk, 40013, 443);
+	c = bpf_map_lookup_elem(&npd_conns, &sk_key);
+	if (!c) {
+		check("conns delete, new connection", false, "the owner was not registered");
+		return;
+	}
+	c->cookie ^= 0xff; /* the entry no longer describes the socket */
+
+	new_connection_at_conns_delete = true;
+	on_delete = register_at_conns_delete;
+	out_skb = (struct sk_buff){ .dev = &dev, .sk = &sk, .head = packet, .data = packet + 20,
+				    .network_header = 0, .len = 40, .data_len = 0 };
+	build(packet, sk.__sk_common.skc_rcv_saddr, sk.__sk_common.skc_daddr, 40013, 443, 0x02);
+	npd_xmit(&out_skb, &dev); /* finds the entry stale and cleans up */
+	on_delete = NULL;
+	if (new_connection_at_conns_delete) {
+		check("conns delete, new connection", false, "the new connection did not register");
+		return;
+	}
+
+	/* The connection that registered meanwhile must still be followed. */
+	mark = nemitted;
+	npd_xmit(&out_skb, &dev); /* its SYN */
+	check("conns delete, new connection", events_of_kind_from(mark, EV_TX) == 1,
+	      "the connection that registered meanwhile is still followed");
+	dump_events(getenv("NPD_EVENTS_CONNS_DELETE"));
+}
+
+#ifdef NPD_AMBIGUOUS_STATE
+/* The record of the ambiguous addresses is full, and the ambiguity is
+ * published while an entry is being removed: the entry cannot be marked and
+ * the record cannot be written. A third connection must still not get the
+ * addresses alone. */
+static void scenario_record_full_after_compare(void)
+{
+	__u64 sk_key = (__u64)&sk;
+	struct conn *c;
+
+	nemitted = npool = 0;
+	for (unsigned port = 41000; port < 41064; port++) {
+		struct tuple t = tuple_key(port);
+		__u64 v = 1;
+
+		bpf_map_update_elem(&npd_ambiguous, &t, &v, BPF_ANY);
+	}
+	open_connection(&sk, 40012, 443);
+	c = bpf_map_lookup_elem(&npd_conns, &sk_key);
+	if (!c) {
+		check("record full, after compare", false, "the owner was not registered");
+		return;
+	}
+	c->cookie ^= 0xff; /* the entry no longer describes the socket */
+
+	interleaved_port = 40012;
+	interleaved_socket = &other;
+	interleaved_ends = false;
+	interleaved_done = false;
+	on_delete = publish_at_delete;
+	answer(&sk, 0x12); /* the read removes the entry it found stale */
+	on_delete = NULL;
+	if (!interleaved_done) {
+		check("record full, after compare", false, "the ambiguity was not published");
+		return;
+	}
+
+	open_connection(&third, 40012, 443); /* a third connection registers the addresses */
+	answer(&third, 0x12);
+	check("record full, after compare", events_of_kind(EV_RX) == 0,
+	      "the third connection does not get them alone");
+	dump_events(getenv("NPD_EVENTS_RECORD_FULL"));
+}
+#endif
+
+/* The events of a scenario as the helper would deliver them, so that the
+ * final text and JSON can be checked on what the programs really emitted. */
+static const char *addr_of(char *out, size_t n, __u8 family, const __u8 *a, __u16 port)
+{
+	if (family == 4)
+		snprintf(out, n, "%u.%u.%u.%u:%u", a[0], a[1], a[2], a[3], port);
+	else
+		snprintf(out, n, "[%u:%u::%u]:%u", a[0], a[1], a[14], port);
+	return out;
+}
+
+static void dump_events(const char *path)
+{
+	static const char *kinds[] = { "", "state", "drop", "tx", "rx", "ambiguous" };
+	char src[64], dst[64];
+	FILE *f;
+
+	if (!path || !(f = fopen(path, "w")))
+		return;
+	fprintf(f, "[");
+	for (int i = 0; i < nemitted; i++) {
+		struct event *e = &emitted[i];
+
+		fprintf(f, "%s{\"kind\":\"%s\",\"ts\":%llu,\"conn\":%llu", i ? "," : "",
+			e->kind <= 5 ? kinds[e->kind] : "", (unsigned long long)e->ts, (unsigned long long)e->conn);
+		if (e->kind == EV_STATE)
+			fprintf(f, ",\"pid\":%u,\"comm\":\"%s\",\"cookie\":%llu,\"same_netns\":%s",
+				e->tgid, (const char *)e->comm, (unsigned long long)e->cookie,
+				e->same_netns ? "true" : "false");
+		fprintf(f, ",\"old\":%u,\"new\":%u,\"errno\":%u,\"retrans\":%u",
+			e->oldstate, e->newstate, e->err, e->retrans);
+		fprintf(f, ",\"src\":\"%s\",\"dst\":\"%s\"",
+			addr_of(src, sizeof(src), e->family, e->saddr, e->sport),
+			addr_of(dst, sizeof(dst), e->family, e->daddr, e->dport));
+		fprintf(f, ",\"flags\":%u,\"ifindex\":%u", e->tcp_flags, e->ifindex);
+		if (e->kind == EV_DROP)
+			fprintf(f, ",\"dir\":\"%s\",\"reason\":\"NETFILTER_DROP\"",
+				e->ingress ? "ingress" : "egress");
+		fprintf(f, "}");
+	}
+	fprintf(f, "]\n");
+	fclose(f);
+}
+
 int main(void)
 {
 	scene();
@@ -511,8 +663,10 @@ int main(void)
 	scenario_compare_then_delete();
 	scenario_close_after_compare();
 	scenario_delete_newer_owner();
+	scenario_conns_delete_new_connection();
 #ifdef NPD_AMBIGUOUS_STATE
 	scenario_record_full();
+	scenario_record_full_after_compare();
 #endif
 	printf("%s\n", failures ? "FAILED" : "PASS");
 	return failures ? 1 : 0;
