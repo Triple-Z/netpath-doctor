@@ -26,6 +26,10 @@
 //                      connection ends
 //   stale read, new owner  another CPU ends the connection and a new one
 //                      registers while the read removes the entry
+//   conns delete, new connection  a newer connection starts on the same socket
+//                      before the removal of the old entry is committed
+//   conns delete, committed  the same after it is committed: not followed,
+//                      and the trace says that something was lost
 //   record full       the record of the addresses claimed twice is full
 //
 // Build: cc -std=gnu11 -I stub -o harness stub/harness.c   (see stub_test.go)
@@ -110,6 +114,16 @@ static void scene(void)
 #ifdef NPD_AMBIGUOUS_STATE
 	map_init(&npd_ambiguous, sizeof(struct tuple), sizeof(__u64), 64);
 #endif
+#ifdef NPD_GUARD
+	map_init(&npd_guard, sizeof(__u32), sizeof(__u64), 1);
+#endif
+	{
+		__u32 k = 0;
+		__u64 v = 0;
+
+		bpf_map_update_elem(&npd_lost, &k, &v, BPF_ANY);
+		bpf_map_update_elem(&npd_unparsed, &k, &v, BPF_ANY);
+	}
 
 	memset(&net, 0, sizeof(net));
 	memset(&dev, 0, sizeof(dev));
@@ -146,6 +160,16 @@ static struct tuple tuple_key(__u16 port)
 	memcpy(t.saddr, &local, 4);
 	memcpy(t.daddr, &peer, 4);
 	return t;
+}
+
+static int events_of_kind_from(int from, __u32 kind)
+{
+	int n = 0;
+
+	for (int i = from; i < nemitted; i++)
+		if (emitted[i].kind == kind)
+			n++;
+	return n;
 }
 
 static int events_of_kind(__u32 kind)
@@ -188,6 +212,23 @@ static void check(const char *what, bool ok, const char *detail)
 	printf("%-22s %-6s %s\n", what, ok ? "ok" : "FAILED", detail);
 	if (!ok)
 		failures++;
+}
+
+static void dump_events(const char *path);
+static int lost_events(void);
+
+/* Every scenario starts from an empty trace: nothing lost, and no ambiguity
+ * that could not be remembered. */
+static void reset_trace(void)
+{
+	__u32 k = 0;
+	__u64 v = 0;
+
+	bpf_map_update_elem(&npd_lost, &k, &v, BPF_ANY);
+	bpf_map_update_elem(&npd_unparsed, &k, &v, BPF_ANY);
+#ifdef NPD_GUARD
+	bpf_map_update_elem(&npd_guard, &k, &v, BPF_ANY);
+#endif
 }
 
 /* A live connection attributes the answer. */
@@ -493,26 +534,238 @@ static void scenario_record_full(void)
 }
 #endif
 
+/* A newer connection starts on the same socket while a cleanup removes the
+ * entry of the connection table. */
+static bool start_at_index_delete;  /* before the removal is committed */
+static bool start_at_conns_delete;  /* after it is committed */
+static bool started;
+
+static void start_connection_at_delete(void *map, const void *key)
+{
+	(void)key;
+	if (started)
+		return;
+	if (start_at_index_delete && map == (void *)&npd_tuples) {
+		started = true;
+		npd_state(&sk, 7, 2); /* CLOSE -> SYN_SENT: a newer connection on this socket */
+	} else if (start_at_conns_delete && map == (void *)&npd_conns) {
+		started = true;
+		npd_state(&sk, 7, 2);
+	}
+}
+
+/* A cleanup that found the entry of a connection stale removes it; a newer
+ * connection starts on the same socket before that removal is committed. The
+ * newer connection must keep its entry and be followed. */
+static void scenario_conns_delete_new_connection(void)
+{
+	__u64 sk_key = (__u64)&sk;
+	struct conn *c;
+	int mark;
+
+	nemitted = npool = 0;
+	open_connection(&sk, 40013, 443);
+	c = bpf_map_lookup_elem(&npd_conns, &sk_key);
+	if (!c) {
+		check("conns delete, new connection", false, "the owner was not registered");
+		return;
+	}
+	c->cookie ^= 0xff; /* the entry no longer describes the socket */
+
+	start_at_index_delete = true;
+	start_at_conns_delete = false;
+	started = false;
+	on_delete = start_connection_at_delete;
+	out_skb = (struct sk_buff){ .dev = &dev, .sk = &sk, .head = packet, .data = packet + 20,
+				    .network_header = 0, .len = 40, .data_len = 0 };
+	build(packet, sk.__sk_common.skc_rcv_saddr, sk.__sk_common.skc_daddr, 40013, 443, 0x02);
+	npd_xmit(&out_skb, &dev); /* finds the entry stale and cleans up */
+	on_delete = NULL;
+	if (!started) {
+		check("conns delete, new connection", false, "the newer connection did not start");
+		return;
+	}
+
+	/* The connection that started meanwhile must still be followed. */
+	mark = nemitted;
+	npd_xmit(&out_skb, &dev); /* its SYN */
+	check("conns delete, new connection", events_of_kind_from(mark, EV_TX) == 1,
+	      "the connection that started meanwhile is still followed");
+	dump_events(getenv("NPD_EVENTS_CONNS_DELETE"));
+}
+
+/* The same, after the removal was committed: the newer connection cannot take
+ * the entry over, it is not followed, and the trace says that something was
+ * lost, so that nothing is concluded from its absence. */
+static void scenario_conns_delete_committed(void)
+{
+	__u64 sk_key = (__u64)&sk;
+	struct conn *c;
+	int mark, before = lost_events();
+
+	nemitted = npool = 0;
+	open_connection(&sk, 40014, 443);
+	c = bpf_map_lookup_elem(&npd_conns, &sk_key);
+	if (!c) {
+		check("conns delete, committed", false, "the owner was not registered");
+		return;
+	}
+	c->cookie ^= 0xff; /* the entry no longer describes the socket */
+
+	start_at_index_delete = false;
+	start_at_conns_delete = true;
+	started = false;
+	on_delete = start_connection_at_delete;
+	out_skb = (struct sk_buff){ .dev = &dev, .sk = &sk, .head = packet, .data = packet + 20,
+				    .network_header = 0, .len = 40, .data_len = 0 };
+	build(packet, sk.__sk_common.skc_rcv_saddr, sk.__sk_common.skc_daddr, 40014, 443, 0x02);
+	npd_xmit(&out_skb, &dev); /* finds the entry stale and cleans up */
+	on_delete = NULL;
+	if (!started) {
+		check("conns delete, committed", false, "the newer connection did not start");
+		return;
+	}
+
+	mark = nemitted;
+	npd_xmit(&out_skb, &dev); /* its SYN */
+	check("conns delete, committed",
+	      events_of_kind_from(mark, EV_TX) == 0 && lost_events() > before,
+	      "it is not followed, and the trace says that something was lost");
+	dump_events(getenv("NPD_EVENTS_CONNS_COMMITTED"));
+}
+
+#ifdef NPD_AMBIGUOUS_STATE
+/* The record of the ambiguous addresses is full, and the ambiguity is
+ * published while an entry is being removed: the entry cannot be marked and
+ * the record cannot be written. A third connection must still not get the
+ * addresses alone. */
+static void scenario_record_full_after_compare(void)
+{
+	__u64 sk_key = (__u64)&sk;
+	struct conn *c;
+
+	nemitted = npool = 0;
+	for (unsigned port = 41000; port < 41064; port++) {
+		struct tuple t = tuple_key(port);
+		__u64 v = 1;
+
+		bpf_map_update_elem(&npd_ambiguous, &t, &v, BPF_ANY);
+	}
+	open_connection(&sk, 40012, 443);
+	c = bpf_map_lookup_elem(&npd_conns, &sk_key);
+	if (!c) {
+		check("record full, after compare", false, "the owner was not registered");
+		return;
+	}
+	c->cookie ^= 0xff; /* the entry no longer describes the socket */
+
+	interleaved_port = 40012;
+	interleaved_socket = &other;
+	interleaved_ends = false;
+	interleaved_done = false;
+	on_delete = publish_at_delete;
+	answer(&sk, 0x12); /* the read removes the entry it found stale */
+	on_delete = NULL;
+	if (!interleaved_done) {
+		check("record full, after compare", false, "the ambiguity was not published");
+		return;
+	}
+	check("record full, after compare", events_of_kind(EV_RX) == 0,
+	      "the third connection does not get them alone");
+	dump_events(getenv("NPD_EVENTS_RECORD_FULL"));
+}
+#endif
+
+/* The events of a scenario as the helper would deliver them, so that the
+ * final text and JSON can be checked on what the programs really emitted. */
+static const char *addr_of(char *out, size_t n, __u8 family, const __u8 *a, __u16 port)
+{
+	if (family == 4)
+		snprintf(out, n, "%u.%u.%u.%u:%u", a[0], a[1], a[2], a[3], port);
+	else
+		snprintf(out, n, "[%u:%u::%u]:%u", a[0], a[1], a[14], port);
+	return out;
+}
+
+static int lost_events(void)
+{
+	__u32 k = 0;
+	__u64 *n = bpf_map_lookup_elem(&npd_lost, &k);
+
+	return n ? (int)*n : 0;
+}
+
+static void dump_events(const char *path)
+{
+	static const char *kinds[] = { "", "state", "drop", "tx", "rx", "ambiguous" };
+	char src[64], dst[64];
+	FILE *f;
+
+	if (!path || !(f = fopen(path, "w")))
+		return;
+	fprintf(f, "{\"lost\":%d,\"events\":[", lost_events());
+	for (int i = 0; i < nemitted; i++) {
+		struct event *e = &emitted[i];
+
+		fprintf(f, "%s{\"kind\":\"%s\",\"ts\":%llu,\"conn\":%llu", i ? "," : "",
+			e->kind <= 5 ? kinds[e->kind] : "", (unsigned long long)e->ts, (unsigned long long)e->conn);
+		if (e->kind == EV_STATE)
+			fprintf(f, ",\"pid\":%u,\"comm\":\"%s\",\"cookie\":%llu,\"same_netns\":%s",
+				e->tgid, (const char *)e->comm, (unsigned long long)e->cookie,
+				e->same_netns ? "true" : "false");
+		fprintf(f, ",\"old\":%u,\"new\":%u,\"errno\":%u,\"retrans\":%u",
+			e->oldstate, e->newstate, e->err, e->retrans);
+		fprintf(f, ",\"src\":\"%s\",\"dst\":\"%s\"",
+			addr_of(src, sizeof(src), e->family, e->saddr, e->sport),
+			addr_of(dst, sizeof(dst), e->family, e->daddr, e->dport));
+		fprintf(f, ",\"flags\":%u,\"ifindex\":%u", e->tcp_flags, e->ifindex);
+		if (e->kind == EV_DROP)
+			fprintf(f, ",\"dir\":\"%s\",\"reason\":\"NETFILTER_DROP\"",
+				e->ingress ? "ingress" : "egress");
+		fprintf(f, "}");
+	}
+	fprintf(f, "]}\n");
+	fclose(f);
+}
+
 int main(void)
 {
 	scene();
+	reset_trace();
 	scenario_control();
 #ifdef NPD_SOCKET_LIFECYCLE
+	reset_trace();
 	scenario_closed();
+	reset_trace();
 	scenario_closed_held();
 #endif
+	reset_trace();
 	scenario_unreadable();
+	reset_trace();
 	scenario_ambiguous();
+	reset_trace();
 	scenario_lost_insert();
 #ifdef NPD_REVALIDATE
+	reset_trace();
 	scenario_in_flight();
 #endif
+	reset_trace();
 	scenario_stale_delete();
+	reset_trace();
 	scenario_compare_then_delete();
+	reset_trace();
 	scenario_close_after_compare();
+	reset_trace();
 	scenario_delete_newer_owner();
+	reset_trace();
+	scenario_conns_delete_new_connection();
+	reset_trace();
+	scenario_conns_delete_committed();
 #ifdef NPD_AMBIGUOUS_STATE
+	reset_trace();
 	scenario_record_full();
+	reset_trace();
+	scenario_record_full_after_compare();
 #endif
 	printf("%s\n", failures ? "FAILED" : "PASS");
 	return failures ? 1 : 0;
