@@ -73,7 +73,7 @@ static void map_init(void *obj, unsigned key_size, unsigned value_size, unsigned
 	m->key_size = key_size;
 	m->value_size = value_size;
 	m->cap = cap;
-	m->slots = cap * 16;
+	m->slots = cap * 16 + 1024; // every update replaces an element
 	m->keys = calloc(m->slots, key_size);
 	m->vals = calloc(m->slots, value_size);
 	m->current = calloc(m->slots, 1);
