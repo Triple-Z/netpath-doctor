@@ -57,6 +57,9 @@ const (
 	MsgFlagRedact      MsgID = "flag.redact"
 	MsgFlagShare       MsgID = "flag.share"
 	MsgFlagLang        MsgID = "flag.lang"
+	MsgFlagEBPF        MsgID = "flag.ebpf"
+	MsgFlagEBPFHelper  MsgID = "flag.ebpf-helper"
+	MsgFlagWatch       MsgID = "flag.watch"
 )
 
 const (
@@ -74,6 +77,11 @@ const (
 	MsgErrDoHResolve MsgID = "err.doh.resolve"
 	// MsgErrProcNotFound reports --proc matching no process.
 	MsgErrProcNotFound MsgID = "err.proc.not-found"
+	// MsgErrWatchUsage and friends reject flag combinations without effect.
+	MsgErrWatchUsage      MsgID = "err.watch.usage"
+	MsgErrWatchRange      MsgID = "err.watch.range"
+	MsgErrEBPFNeedsWatch  MsgID = "err.ebpf.needs-watch"
+	MsgErrHelperNeedsEBPF MsgID = "err.ebpf-helper.needs-ebpf"
 	// MsgSkipDirectTCPFailed explains probes skipped after a dead direct path.
 	MsgSkipDirectTCPFailed MsgID = "skip.direct-tcp-failed"
 	// MsgSkipPlaintextPort explains a TLS probe skipped on a plaintext port.
@@ -130,6 +138,7 @@ const (
 	MsgSectionRoute    MsgID = "section.route"
 	MsgSectionIface    MsgID = "section.iface"
 	MsgSectionTCP      MsgID = "section.tcp"
+	MsgSectionKtrace   MsgID = "section.ktrace"
 	MsgSectionBanner   MsgID = "section.banner"
 	MsgSectionTLS      MsgID = "section.tls"
 	MsgSectionHTTP     MsgID = "section.http"
@@ -196,6 +205,40 @@ const (
 	MsgSSEFail     MsgID = "render.sse.fail"
 	MsgSSEReceived MsgID = "render.sse.received"
 	MsgSSEAlive    MsgID = "render.sse.alive"
+)
+
+// -------------------------------------------------------- kernel trace
+
+const (
+	MsgKtraceOff          MsgID = "ktrace.off"
+	MsgKtracePartial      MsgID = "ktrace.partial"
+	MsgKtraceLost         MsgID = "ktrace.lost"
+	MsgKtraceUnparsed     MsgID = "ktrace.unparsed"
+	MsgKtraceWatch        MsgID = "ktrace.watch"
+	MsgKtraceNoFlows      MsgID = "ktrace.no-flows"
+	MsgKtraceNoFlowsMaybe MsgID = "ktrace.no-flows.incomplete"
+	MsgKtraceLimits       MsgID = "ktrace.limits"
+	MsgKtraceMore         MsgID = "ktrace.more"
+	MsgKtraceSYN          MsgID = "ktrace.flow.syn"
+	MsgKtraceNoSYN        MsgID = "ktrace.flow.no-syn"
+	MsgKtraceReply        MsgID = "ktrace.flow.reply"
+	MsgKtraceRST          MsgID = "ktrace.flow.rst"
+	MsgKtraceRetrans      MsgID = "ktrace.flow.retransmits"
+	MsgKtraceDrop         MsgID = "ktrace.flow.drop"
+	MsgKtraceOtherNetNS   MsgID = "ktrace.flow.other-netns"
+	MsgKtraceAmbiguous    MsgID = "ktrace.flow.ambiguous"
+	MsgKtraceNoIface      MsgID = "ktrace.no-iface"
+	MsgKtraceIfaceIndex   MsgID = "ktrace.iface-index"
+	MsgKtraceTUNEvidence  MsgID = "ktrace.tun-evidence"
+
+	MsgDropHintFirewall MsgID = "ktrace.drop.firewall"
+	MsgDropHintRPFilter MsgID = "ktrace.drop.rpfilter"
+	MsgDropHintTC       MsgID = "ktrace.drop.tc"
+	MsgDropHintCgroup   MsgID = "ktrace.drop.cgroup"
+	MsgDropHintQdisc    MsgID = "ktrace.drop.qdisc"
+	MsgDropHintNeigh    MsgID = "ktrace.drop.neigh"
+	MsgDropHintRoute    MsgID = "ktrace.drop.route"
+	MsgDropHintMTU      MsgID = "ktrace.drop.mtu"
 )
 
 // --------------------------------------------------------------- probe

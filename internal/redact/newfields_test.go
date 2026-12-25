@@ -48,3 +48,44 @@ func TestShareCoversTheKernelFields(t *testing.T) {
 		}
 	}
 }
+
+// The kernel trace of v0.2: addresses share the numbering of the report, enums
+// and the kernel's own drop reasons survive, helper errors are scrubbed.
+func TestShareCoversTheKernelTrace(t *testing.T) {
+	reasons := []string{"NETFILTER_DROP", "IP_RPFILTER", "TC_EGRESS", "TC_INGRESS", "BPF_CGROUP_EGRESS",
+		"QDISC_DROP", "NEIGH_FAILED", "IP_OUTNOROUTES", "PKT_TOO_BIG", "NO_SOCKET", "TCP_RESET"}
+	rep, attr, _ := filled(t)
+	rep.Agents[0].User = "alice"
+	rep.Probes.TCP[0].RemoteAddr = "203.0.113.9:443"
+	flow := model.KernelFlow{Scope: "probe", Mode: "direct", Outcome: "timeout", Reset: "received",
+		Command: "alice", RequestedAddr: "203.0.113.9:443", LocalAddr: "192.168.77.9:51514",
+		RemoteAddr: "203.0.113.9:443", WireAddr: "[2001:db8::77]:443", EgressIface: "enx021122334477", ReplyIface: "tun0"}
+	for _, r := range reasons {
+		flow.Drops = append(flow.Drops, model.KernelDrop{Reason: r, Iface: "eth0", Direction: "egress", Count: 1})
+	}
+	rep.KernelTrace = &model.KernelTrace{Status: "partial", ReasonCode: "load_failed", Features: []string{"tcp_state"},
+		Err: "open /home/alice/bin/netpath-doctor-ebpf: permission denied", Flows: []model.KernelFlow{flow}}
+
+	cli.ApplyRedaction(rep, attr, &cli.Options{Redact: true})
+	kt := rep.KernelTrace
+	got := kt.Flows[0]
+	if kt.Status != "partial" || kt.ReasonCode != "load_failed" || kt.Features[0] != "tcp_state" ||
+		got.Scope != "probe" || got.Mode != "direct" || got.Outcome != "timeout" || got.Reset != "received" || got.ReplyIface != "tun0" {
+		t.Errorf("enum rewritten: %+v", kt)
+	}
+	for i, d := range got.Drops {
+		if d.Reason != reasons[i] || d.Direction != "egress" || d.Iface != "eth0" {
+			t.Errorf("drop rewritten: %+v, want %s", d, reasons[i])
+		}
+	}
+	if got.RemoteAddr != rep.Probes.TCP[0].RemoteAddr || !strings.HasPrefix(got.RemoteAddr, "<pub-ip#") {
+		t.Errorf("numbering differs: %q and %q", got.RemoteAddr, rep.Probes.TCP[0].RemoteAddr)
+	}
+	for format, text := range outputs(t, rep, *attr) {
+		for _, leak := range []string{"alice", "203.0.113.9", "192.168.77.9", "db8::77", "021122334477"} {
+			if strings.Contains(text, leak) {
+				t.Errorf("%s output leaks %q", format, leak)
+			}
+		}
+	}
+}

@@ -56,6 +56,9 @@ type Options struct {
 	FakeIPRange string
 	MaxIPs      int
 	Redact      bool
+	EBPF        bool          // --ebpf: use the optional kernel observer
+	EBPFHelper  string        // --ebpf-helper: explicit path to it
+	Watch       time.Duration // --watch: observation window of the process mode
 	// Lang is the resolved output language. It is decided before the flag set
 	// is built so that --help and flag parse errors speak it too.
 	Lang i18n.Lang
@@ -164,6 +167,7 @@ func parseFlags(args []string, stderr io.Writer, lang i18n.Lang) (*Options, erro
 	// still registered so it shows up in --help and is consumed by the parser.
 	fs.StringVar(&o.LangRaw, "lang", "", i18n.T(lang, i18n.MsgFlagLang))
 	registerRedactFlags(fs, o, lang)
+	registerTraceFlags(fs, o, lang)
 
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "%s\n\n%s\n%s\n%s\n%s\n\n%s\n%s\n%s\n%s\n%s\n%s\n\n%s\n",
@@ -204,6 +208,11 @@ func parseFlags(args []string, stderr io.Writer, lang i18n.Lang) (*Options, erro
 	}
 	if len(rest) > 0 {
 		o.Target = rest[0]
+	}
+	if !o.ShowVersion {
+		if err := checkTraceFlags(fs, o); err != nil {
+			return nil, err
+		}
 	}
 	return o, nil
 }
@@ -569,8 +578,10 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 		primaryIP = traceIPs[0]
 	}
 
+	trace := startProbeTrace(ctx, opts)
 	directTCP := probe.DialTCP(ctx, probe.TCPOptions{
 		Host: t.Host, Port: t.Port, IP: primaryIP, Timeout: opts.Timeout, Lang: lang,
+		Control: trace.control("direct"),
 	})
 	rep.Probes.TCP = append(rep.Probes.TCP, directTCP)
 
@@ -579,11 +590,13 @@ func runTargetMode(ctx context.Context, col platform.Collector, rep *model.Repor
 	if proxyURL != "" {
 		viaProxy := probe.DialTCP(ctx, probe.TCPOptions{
 			Host: t.Host, Port: t.Port, Timeout: opts.Timeout, Proxy: proxyURL, Lang: lang,
+			Control: trace.control("proxy"),
 		})
 		rep.Probes.TCP = append(rep.Probes.TCP, viaProxy)
 		proxyTCPOK = viaProxy.OK
 		_ = proxyKey
 	}
+	trace.finish(ctx, col, rep)
 
 	// Prove the proxy ports are alive: lsof run as a normal user cannot see a
 	// root-owned listener, so reachability must come from a real TCP connect.
@@ -725,12 +738,14 @@ func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Repo
 		if err != nil {
 			p.Err = err.Error()
 			rep.Process = p
+			noProcessToWatch(rep, opts)
 			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable, Lang: lang})
 			return nil
 		}
 		if len(pids) == 0 {
 			p.Err = i18n.T(lang, i18n.MsgErrProcNotFound, i18n.Vars{"name": opts.Proc})
 			rep.Process = p
+			noProcessToWatch(rep, opts)
 			rep.Findings, rep.Verdict = diagnose.Analyze(diagnose.Input{Report: rep, ProxyReachable: proxyReachable, Lang: lang})
 			return nil
 		}
@@ -738,6 +753,7 @@ func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Repo
 		p.PIDs = pids
 	}
 
+	watch := startWatch(ctx, opts, p.PIDs)
 	for _, pid := range p.PIDs {
 		socks, err := col.ProcessSockets(ctx, pid)
 		if err != nil {
@@ -753,6 +769,7 @@ func runProcessMode(ctx context.Context, col platform.Collector, rep *model.Repo
 		p.Command = "pid " + strings.Join(mapInts(p.PIDs), ",")
 	}
 	rep.Process = p
+	finishWatch(ctx, watch, opts.Watch, rep)
 
 	// Give the process mode the same environment findings so the output is
 	// useful on its own.

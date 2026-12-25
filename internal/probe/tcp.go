@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Triple-Z/netpath-doctor/internal/i18n"
@@ -32,6 +33,9 @@ type TCPOptions struct {
 	// Lang selects the language of the natural-language fields the TCP-layer
 	// probes produce. Empty means the default (en).
 	Lang i18n.Lang
+	// Control is called for every socket right before it connects, as in
+	// net.Dialer. Nil, the default, changes nothing.
+	Control func(network, address string, c syscall.RawConn) error
 }
 
 // DialTCP performs one TCP handshake and reports how long it took.
@@ -66,10 +70,10 @@ func DialTCP(ctx context.Context, opts TCPOptions) model.TCPResult {
 		err  error
 	)
 	if opts.Proxy == "" {
-		d := net.Dialer{Timeout: timeout}
+		d := net.Dialer{Timeout: timeout, Control: opts.Control}
 		conn, err = d.DialContext(cctx, "tcp", addr)
 	} else {
-		conn, err = dialViaProxy(cctx, opts.Proxy, opts.Host, opts.Port, timeout, opts.Lang)
+		conn, err = dialViaProxy(cctx, opts.Proxy, opts.Host, opts.Port, timeout, opts.Lang, opts.Control)
 	}
 	res.DurationMs = msSince(start)
 	if err != nil {
@@ -122,12 +126,12 @@ func recordTCPInfo(res *model.TCPResult, conn net.Conn) {
 
 // dialViaProxy establishes a tunnel through an HTTP CONNECT or SOCKS5 proxy and
 // returns the tunnelled connection.
-func dialViaProxy(ctx context.Context, proxyURL, host string, port int, timeout time.Duration, lang i18n.Lang) (net.Conn, error) {
+func dialViaProxy(ctx context.Context, proxyURL, host string, port int, timeout time.Duration, lang i18n.Lang, control func(string, string, syscall.RawConn) error) (net.Conn, error) {
 	phost, pport := netparse.ProxyHostPort(proxyURL)
 	if phost == "" {
 		return nil, fmt.Errorf("invalid proxy URL %q", proxyURL)
 	}
-	d := net.Dialer{Timeout: timeout}
+	d := net.Dialer{Timeout: timeout, Control: control}
 	proxyAddr := net.JoinHostPort(phost, strconv.Itoa(pport))
 	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {

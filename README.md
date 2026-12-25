@@ -43,9 +43,11 @@ NetPath-Doctor measures each layer instead and tells you which one to change.
 ## Key Features
 
 - **One static binary, zero dependencies.** Go standard library only,
-  `CGO_ENABLED=0`, no runtime assets. Every collection step and probe is
-  read-only: it never writes a config file, never changes a route, never
-  touches a proxy setting, never restarts a process.
+  `CGO_ENABLED=0`, no runtime assets. A default run is read-only throughout: it
+  never writes a config file, never changes a route, never touches a proxy
+  setting, never restarts a process. Only an explicit `--ebpf` temporarily loads
+  eBPF programs, which observe and never drop, change or redirect traffic; the
+  kernel unloads them when the helper process ends.
 - **Three-way DNS comparison.** The system resolver (what an ordinary
   application sees), a raw UDP/53 query to every configured nameserver, and a
   TLS-validated DoH reference answer whose transport is pinned to a literal IP
@@ -84,6 +86,14 @@ NetPath-Doctor measures each layer instead and tells you which one to change.
   SMTP, IMAP, MySQL, PostgreSQL, Redis, MongoDB, …) it reads the banner after
   the handshake. TCP up, application layer silent → `L7_SWALLOWED`, with a
   proactive `PORT_NONHTTP_ON_TUN` warning before you even wait for the timeout.
+- **Kernel evidence on Linux (optional).** `--ebpf` shows what the kernel did
+  with a connection: which interface the SYN left through, whether and where an
+  answer came back, and whether this machine dropped the packet itself and why.
+  `--watch` lists the connections a running process opens, short-lived ones
+  included. It needs Linux 6.1+ and a
+  [separately installed helper](docs/ebpf.md); without it, or without the
+  permission for it, the normal diagnosis runs unchanged and says what is
+  missing.
 - **Two-layer privacy.** Credentials in proxy URLs, query parameters and
   process arguments are scrubbed from every report, always. `--redact`
   (alias `--share`) additionally pseudo-anonymises addresses, usernames, home
@@ -110,6 +120,10 @@ Every release ships static binaries for `darwin` and `linux` on `amd64` and
 tar -xzf netpath-doctor_<version>_<os>_<arch>.tar.gz
 install -m 0755 netpath-doctor ~/.local/bin/netpath-doctor
 ```
+
+The optional eBPF helper for Linux is an archive of its own,
+`netpath-doctor-ebpf_<version>_linux_<arch>.tar.gz`; see
+[docs/ebpf.md](docs/ebpf.md) for installation and permissions.
 
 ### go install
 
@@ -138,13 +152,14 @@ netpath-doctor http://example.com       # plaintext HTTP path
 netpath-doctor github.com:22            # non-HTTP port behind a fake-IP TUN
 netpath-doctor --json api.openai.com    # machine-readable report
 netpath-doctor --proc opencode          # every socket of a running process
+netpath-doctor --ebpf github.com:22     # Linux: what did the kernel do with it?
 ```
 
 Run `netpath-doctor -h` for the full flag list: `--port`, `--path`,
 `--timeout`, `--ws` / `--ws-path`, `--sse` / `--sse-path` / `--sse-hold`,
 `--doh` / `--no-doh`, `--no-udp`, `--no-http`, `--tls` / `--no-tls`,
 `--insecure`, `--fakeip-range`, `--max-ips`, `--no-color`, `--lang`,
-`--redact` / `--share`, `--version`.
+`--redact` / `--share`, `--ebpf` / `--ebpf-helper` / `--watch`, `--version`.
 
 ## Real-World Examples
 
@@ -184,6 +199,18 @@ Process mode lists every socket of the process, classifies each peer (fake-IP,
 Tailscale/CGNAT, loopback) and flags split paths (`PROC_SPLIT_PATH`) and
 fake-IP traffic (`PROC_TRAFFIC_FAKEIP`) without tracing a target.
 
+**Which part of the path swallows the SYN (Linux)**
+
+```sh
+netpath-doctor --ebpf github.com:22
+netpath-doctor --ebpf --proc claude --watch 10s
+```
+
+A plain timeout looks the same whether a local firewall rule, a VPN or the remote
+end is to blame. With the kernel evidence it becomes `KTRACE_LOCAL_DROP` (this
+machine dropped it, with the reason) or `KTRACE_SYN_NO_REPLY` (it left through
+this interface and nothing came back).
+
 **Switch language, share safely**
 
 ```sh
@@ -205,7 +232,7 @@ organisation names stay readable, so skim the report before you post it.
 | Platform | Collection | Application-layer probes |
 | --- | --- | --- |
 | macOS | Full: `scutil`, `route`, `ifconfig`, `netstat`, `lsof`, `dscacheutil`, `networksetup`, `ps` | Full |
-| Linux | Routing and interfaces: `ip route`, `ip rule`, `resolvectl`, sysfs, `ss`, `/proc`, `ps`; TUN ownership from `/proc/<pid>/fdinfo`; kernel `TCP_INFO` RTT and retransmits | Full |
+| Linux | Routing and interfaces: `ip route`, `ip rule`, `resolvectl`, sysfs, `ss`, `/proc`, `ps`; TUN ownership from `/proc/<pid>/fdinfo`; kernel `TCP_INFO` RTT and retransmits; optional eBPF trace (6.1+, `amd64` / `arm64`) | Full |
 | Anything else | Explicit "unsupported" errors | Full |
 
 On an unsupported platform the OS collection returns clear errors and the DNS,
@@ -218,17 +245,14 @@ and `retransmits` are simply absent there rather than guessed.
 ## Documentation
 
 - [Architecture (English)](docs/architecture.md) · [架构设计（简体中文）](docs/architecture.zh-CN.md)
+- [Kernel trace with eBPF](docs/ebpf.md): installation, permissions, overhead, tested environments
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - [Terminal demo assets](docs/assets)
 
 ## Roadmap
 
-- **v0.2 — Linux eBPF socket attribution.** Which process really holds a given
-  fake-IP connection, plus per-flow RTT and retransmits for connections that are
-  already gone. The two things eBPF is *not* needed for shipped in v0.1.2:
-  `/proc/<pid>/fdinfo` for TUN ownership and `TCP_INFO` for the RTT and
-  retransmissions of a connection that is still open. The interface is already
-  reserved in `internal/platform`.
+- **More kernel evidence.** Where DNS queries really go, and an inventory of the
+  eBPF programs other software has attached.
 - **`--preset ai`.** One command that runs the whole AI toolchain matrix
   (Anthropic, OpenAI, GitHub, npm, PyPI, MCP endpoints) and prints a single
   pass/fail table.
@@ -239,3 +263,5 @@ and `retransmits` are simply absent there rather than guessed.
 
 [MITNC — MIT + NO CLAUDE License](LICENSE). Free to use, modify and
 redistribute, with one exclusion: see the `LICENSE` file for the exact terms.
+The eBPF programs in `ebpf/bpf`, and only those, are
+[`MIT OR GPL-2.0-only`](ebpf/bpf/LICENSE).

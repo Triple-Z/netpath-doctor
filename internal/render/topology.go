@@ -202,12 +202,13 @@ func buildSections(r *model.Report, attr diagnose.Attribution, lang i18n.Lang) [
 	if r.Mode != "target" {
 		// Process mode has no target to trace; showing eleven empty sections
 		// would only bury the socket list.
-		return out
+		return append(out, ktraceSection(r, lang)...)
 	}
 	out = append(out, dnsSection(r, lang)...)
 	out = append(out, routeSection(r, attr, lang)...)
 	out = append(out, ifaceSection(r, attr, lang)...)
 	out = append(out, tcpSection(r, lang)...)
+	out = append(out, ktraceSection(r, lang)...)
 	out = append(out, bannerSection(r, lang)...)
 	out = append(out, tlsSection(r, lang)...)
 	out = append(out, httpSection(r, lang)...)

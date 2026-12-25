@@ -73,9 +73,9 @@ func TestCatalogParity(t *testing.T) {
 		}
 	}
 
-	// Every one of the 57 diagnosis rules must have a localised title on both
+	// Every one of the 65 diagnosis rules must have a localised title on both
 	// sides.
-	if got, want := len(i18n.FindingCodes), 57; got != want {
+	if got, want := len(i18n.FindingCodes), 65; got != want {
 		t.Fatalf("FindingCodes = %d, want %d", got, want)
 	}
 	seen := map[string]bool{}

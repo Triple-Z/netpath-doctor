@@ -7,7 +7,8 @@ LDFLAGS     := $(strip -s -w $(if $(VERSION),-X github.com/Triple-Z/netpath-doct
 INSTALL_DIR ?=
 
 .DEFAULT_GOAL := build
-.PHONY: all build install uninstall test vet build-all clean help
+.PHONY: all build install uninstall test vet build-all clean help \
+	build-ebpf generate-ebpf ebpf-test-binaries
 
 all: build
 
@@ -46,8 +47,20 @@ build-all: ## Cross-compile for darwin and linux (amd64/arm64)
 	CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-linux-amd64  $(PKG)
 	CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST_DIR)/$(BINARY)-linux-arm64  $(PKG)
 
+build-ebpf: ## Build the optional Linux eBPF helper to bin/netpath-doctor-ebpf (needs Go 1.25+)
+	@mkdir -p $(BIN_DIR)
+	cd ebpf && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w $(if $(VERSION),-X main.version=$(VERSION))" -o ../$(BIN_DIR)/$(BINARY)-ebpf ./cmd/$(BINARY)-ebpf
+
+generate-ebpf: ## Recompile the eBPF object (Linux with clang-18, llvm-18 and libbpf-dev)
+	cd ebpf && BPF2GO_CC=clang-18 BPF2GO_STRIP=llvm-strip-18 C_INCLUDE_PATH="/usr/include/$$(uname -m)-linux-gnu" go generate ./bpf
+
+ebpf-test-binaries: ## Build what the eBPF integration tests run
+	@mkdir -p ebpf/bin
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -o ebpf/bin/$(BINARY)-$$(go env GOARCH) $(PKG)
+	cd ebpf && CGO_ENABLED=0 GOOS=linux go build -trimpath -o bin/$(BINARY)-ebpf-$$(go env GOARCH) ./cmd/$(BINARY)-ebpf
+
 clean: ## Remove build artifacts
-	rm -rf $(BIN_DIR) $(DIST_DIR) $(BINARY) $(BINARY)-*
+	rm -rf $(BIN_DIR) $(DIST_DIR) ebpf/bin $(BINARY) $(BINARY)-*
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "}; /^[a-zA-Z_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

@@ -364,6 +364,7 @@ func Analyze(in Input) ([]model.Finding, string) {
 	fs = append(fs, policyRules(r)...)
 	fs = append(fs, portRules(r)...)
 	fs = append(fs, tcpRules(r, in)...)
+	fs = append(fs, ktraceRules(r, in)...)
 	fs = append(fs, bannerRules(r)...)
 	fs = append(fs, tlsRules(r, in)...)
 	fs = append(fs, httpRules(r)...)
@@ -950,6 +951,9 @@ func tcpRules(r *model.Report, in Input) []model.Finding {
 			}
 			f := newFinding(lang, model.SevWarn, "TCP_ANSWERED_LOCALLY", "tcp", vars)
 			f.Detail = detail(lang, "TCP_ANSWERED_LOCALLY", vars)
+			if e := tunEvidence(r, t.Mode); e != nil {
+				f.Detail += i18n.T(lang, i18n.MsgKtraceTUNEvidence, i18n.Vars{"iface": e.EgressIface})
+			}
 			fs = append(fs, f)
 		}
 		if t.Mode == "proxy" {
@@ -1204,13 +1208,19 @@ func processRules(r *model.Report) []model.Finding {
 	}
 	lang := langOf(r)
 	var fs []model.Finding
+	var flows []model.KernelFlow // connections of the --watch window
+	if r.KernelTrace != nil {
+		flows = r.KernelTrace.Flows
+	}
 	if p.Err != "" {
 		f := newFinding(lang, model.SevWarn, "PROC_INSPECT_FAILED", "process", nil)
 		f.Detail = p.Err
 		fs = append(fs, f)
-		return fs
+		if len(flows) == 0 {
+			return fs
+		}
 	}
-	if len(p.Sockets) == 0 {
+	if len(p.Sockets) == 0 && len(flows) == 0 {
 		vars := i18n.Vars{"pids": p.PIDs}
 		f := newFinding(lang, model.SevInfo, "PROC_NO_SOCKETS", "process", vars)
 		f.Detail = detail(lang, "PROC_NO_SOCKETS", vars)
@@ -1219,11 +1229,26 @@ func processRules(r *model.Report) []model.Finding {
 	}
 
 	var fake, cgnat, loop, pub int
+	var peers []string
+	inSnapshot := map[string]bool{}
 	for _, s := range p.Sockets {
 		if s.RemoteAddr == "" {
 			continue
 		}
-		switch netparse.ClassifyString(s.RemoteAddr).Category {
+		peers = append(peers, s.RemoteAddr)
+		inSnapshot[HostPort(s.LocalAddr, s.LocalPort)+" "+HostPort(s.RemoteAddr, s.RemotePort)] = true
+	}
+	for _, f := range flows {
+		// The snapshot is taken while the trace runs, so both can hold the
+		// same connection.
+		host, _, err := net.SplitHostPort(f.RemoteAddr)
+		if err != nil || inSnapshot[f.LocalAddr+" "+f.RemoteAddr] {
+			continue
+		}
+		peers = append(peers, host)
+	}
+	for _, peer := range peers {
+		switch netparse.ClassifyString(peer).Category {
 		case netparse.CatFakeIP:
 			fake++
 		case netparse.CatCGNAT:
@@ -1263,6 +1288,7 @@ func processRules(r *model.Report) []model.Finding {
 		f.Detail = detail(lang, "PROC_SPLIT_PATH", vars)
 		fs = append(fs, f)
 	}
+	fs = append(fs, connFailures(lang, flows)...)
 	return fs
 }
 

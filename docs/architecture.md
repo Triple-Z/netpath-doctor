@@ -28,11 +28,11 @@ proxy → DNS → route → interface → TCP → application banner → TLS →
 HTTP/2 → WebSocket / SSE — and name the layer where it was hijacked,
 conflicted, or swallowed.**
 
-### Non-goals (v0.1)
+### Non-goals
 
 - Never modify any system network or proxy setting (all collection and probing
-  is read-only)
-- No eBPF kernel tracing (v0.2, the interface is reserved — see §7)
+  is read-only; the optional `--ebpf` only adds observation, see §7)
+- No permanent monitoring, no host-wide traffic statistics
 - No Windows collection (the application-layer probes still work)
 - No automatic repair — only actionable conclusions
 
@@ -95,15 +95,16 @@ internal/
   model/report.go           Report / Finding / Target / DNSResult / ... every struct
   cli/cli.go                flag parsing, target normalisation, orchestration, process mode
   platform/
-    platform.go             Collector interface + EBPFCollector (v0.2 extension point)
+    platform.go             Collector interface
     exec.go                 read-only command runner with timeouts
     collector_darwin.go     //go:build darwin
     collector_linux.go      //go:build linux
     collector_other.go      //go:build !darwin && !linux
-    ebpf_linux.go           //go:build linux   (v0.2 stub)
-    ebpf_other.go           //go:build !linux
+    ebpf.go                 client of the optional eBPF helper: find, check, start, read, stop (§7)
+    cookie_linux.go         //go:build linux   SO_COOKIE, ties a probe socket to its kernel events
     tunholder.go            TUNHolder: kernel evidence that a process owns a TUN device
     tunholder_linux.go      //go:build linux   /proc/<pid>/fdinfo scan
+  ktrace/                   helper protocol and event → connection logic, standard library only (§7)
   parse/
     netparse/               IP classification (fake-ip/CGNAT/…), proxy env, ps, lsof, route semantics
     darwinparse/            scutil --dns / scutil --proxy / route -n get / ifconfig / netstat -rn / dscacheutil
@@ -119,7 +120,13 @@ internal/
   i18n/                     zero-dependency en/zh catalogue, --lang / NETPATH_LANG / LANG resolution (§4.1)
   diagnose/rules.go         pure rule engine (Report → Findings + Verdict)
   render/                   terminal topology + JSON
+ebpf/                       a Go module of its own: the optional helper netpath-doctor-ebpf (§7)
+  bpf/                      eBPF programs, the committed object and a harness that runs them against a fake kernel (stub/), MIT OR GPL-2.0-only
+  cmd/netpath-doctor-ebpf/  argument checks and the event stream
+  internal/tracer/          load, attach, decode, classify failures
+  integration/  bench/  testkernel/
 docs/
+  ebpf.md                   user guide of the kernel trace (also in Simplified Chinese)
   architecture.md           this file
   architecture.zh-CN.md     the same document in Simplified Chinese
   assets/                   terminal demo SVG and VHS recording script
@@ -133,6 +140,7 @@ docs/
 netpath-doctor [flags] <domain | host:port | url>
 netpath-doctor --pid <pid>
 netpath-doctor --proc <name>
+netpath-doctor --ebpf --pid <pid> --watch <duration>
 ```
 
 | Flag | Meaning |
@@ -151,6 +159,8 @@ netpath-doctor --proc <name>
 | `--fakeip-range <cidr>` | register an extra fake-IP block (comma separated) |
 | `--max-ips <n>` | how many resolved addresses to trace, default 2 |
 | `--pid` / `--proc` | process mode: list and classify every socket of a process |
+| `--ebpf` / `--ebpf-helper <path>` | also observe the TCP probes in the kernel, Linux only (§7) |
+| `--watch <d>` | with `--ebpf` and `--pid` / `--proc`: follow new connections, at most 60s (§7) |
 | `--redact` / `--share` | share-safe output: pseudonymise addresses, usernames, home directories, MACs and private host names (§10) |
 | `--lang en\|zh` | output language; defaults to `NETPATH_LANG` → `LANG`/`LC_ALL` → English (§4.1) |
 | `--version` | print the version |
@@ -432,36 +442,133 @@ total) on a path already known to be dead. The orchestrator marks them with a
 
 ---
 
-## 7. v0.2 extension point: eBPF
+## 7. Kernel trace: the optional eBPF helper
 
-The interface already exists in `internal/platform/platform.go`; `ebpf_linux.go`
-ships a v0.1 stub (`Available() == false`, every method returns
-`ErrEBPFNotImplemented`).
+User guide, overhead and tested environments: [ebpf.md](ebpf.md).
 
-```go
-type EBPFCollector interface {
-    Available() bool
-    Attach(ctx context.Context) error
-    Flows(ctx context.Context, pid int) ([]Flow, error)
-    Close() error
-}
-
-type Flow struct {
-    PID        int
-    LocalAddr  string
-    RemoteAddr string
-    Bytes      int64
-    RTT        time.Duration
-    Retrans    int
-}
+```
+netpath-doctor (your user)                 netpath-doctor-ebpf (CAP_BPF, CAP_PERFMON)
+  │  start: -mode probe | watch               │
+  ├──────────────────────────────────────────►│ check the environment, load, attach
+  │◄── ready {features} ──────────────────────┤
+  │  TCP probes / --watch window              │ kernel ──ring buffer──► events
+  │◄── event … ───────────────────────────────┤
+  ├── close stdin ───────────────────────────►│ detach, drain, count losses
+  │◄── summary {lost} ────────────────────────┤ exit: the kernel frees everything
 ```
 
-**Why v0.1 does not wire it up**: `cilium/ebpf` would make the binary depend on
-kernel headers/BTF and break the hard constraint that
-`GOOS=linux go build ./...` succeeds on any machine. The interface lands first,
-so v0.2 can add socket-level attribution — "which process really holds this
-fake-IP connection", "RTT and retransmits per flow" — without touching the
-Collector contract or the renderer.
+**Why a second program.** Linking `cilium/ebpf` would end the zero-dependency
+rule for every user, and running the whole tool with privileges would diagnose
+the wrong environment: `sudo` drops the proxy variables, and routing rules by
+user stop matching. This way the probes stay unprivileged and the main module
+keeps an empty `require`. The compiled object is committed, so building needs
+neither clang nor kernel headers.
+
+**Protocol** (`internal/ktrace`): one JSON object per line, versioned, imported
+by both sides. The client starts the probes only after `ready`.
+
+**Hooks**, all `tp_btf`:
+
+| Tracepoint | Used for | Target mode | `--watch` |
+| --- | --- | --- | --- |
+| `inet_sock_set_state` | owner, outcome, duration, retransmits, socket error | yes | yes |
+| `net_dev_start_xmit` | interface the SYN leaves through | yes | never |
+| `netif_receive_skb` | interface the answer arrives on | yes | never |
+| `kfree_skb` | packets this machine drops, and why | yes | never |
+
+The last three can run for every packet, so they only exist while the TCP probes
+run and are gone before TLS and HTTP start. The retransmission count and the
+socket error are read when the socket closes, so no further hook is needed.
+
+Details that are easy to get wrong:
+
+- The owner is only known at `CLOSE → SYN_SENT`, which runs inside `connect()`;
+  later state changes can happen in interrupt context. The source port is still 0
+  at that moment and is 0 again at `CLOSE`.
+- The kernel reuses socket memory at once. The programs number the connections
+  and forget the socket when it closes; the address never leaves the kernel.
+  Every later state change compares the peer of the socket with the one it had
+  when it was opened, so an entry whose end was missed cannot take over another
+  connection.
+- Only sockets opened by the followed processes are entered in the table, and
+  packets are matched against it. Traffic of others is never reported. The four
+  UIDs of the process are checked again for every new connection, and a process
+  that is gone, whose PID was reused or whose credentials changed is dropped.
+- Two connections with the same addresses (different devices, routing domains
+  or namespaces) stop being attributed. The index keeps the state "two
+  connections claim this", a third one does not get the tuple back, and both
+  flows are marked `ambiguous`. That state does not depend on one entry staying
+  in place: the addresses are recorded in a table that is only ever written,
+  and every change of an index entry is a compare-and-swap on the element
+  itself. An update of a map replaces its element and a delete looks the
+  current one up by key, so comparing and then deleting by key could remove
+  what another CPU wrote in between; a removal therefore claims the element
+  first, and only the CPU that claimed it deletes it. The marker is written
+  before the owners are notified, and the receiving and dropping hooks read the
+  entry again right before they report. A flow that is ambiguous yields no
+  conclusion at all: neither "not seen" nor a positive one from what was
+  recorded for it.
+- Every entry is bound to the identity of the socket, its namespace, its owner
+  and both of its addresses, and is checked in the state, sending and dropping
+  hooks alike; an entry whose socket memory serves another connection is
+  dropped. The process is bound to the start time of its group leader.
+- The entries of the address index name their socket and are checked the same
+  way before an answer or a drop is attributed: an entry of a connection that is
+  gone, or whose socket is another one, is dropped and attributes nothing. A
+  registration that loses to another CPU, or a full index, makes the addresses
+  ambiguous like a second owner.
+- Identity alone does not prove that a connection is still there: a socket that
+  was closed keeps its cookie, its addresses and its owner, and its object can
+  outlive the connection, because the kernel detaches it from its tables before
+  it updates the state and releases it only later. Attributing a packet
+  therefore also requires the socket not to be in state `CLOSE` and still to be
+  attached to its file; a read that succeeds only proves that the memory is
+  readable. The state hook is exempt, since it is what reports the end.
+- Reads never leave the linear part of a packet (`len - data_len`); a header
+  that is not there is counted as unreadable.
+- Packets that cannot be read (a fragment that is not the first one, more than
+  four IPv6 extension headers) are counted. While that count is above zero,
+  absence proves nothing, exactly as after a lost event.
+- The numbers of the drop reasons change between kernels, so names are read from
+  the BTF of the running one.
+- Waking the reader for every event cost up to 55% of the throughput of short
+  connections in the feasibility study. The programs wake it at 64 KiB, and it
+  polls every 50 ms.
+- A probe socket is recognised by its `SO_COOKIE`, not by address and port, which
+  a transparent proxy may change.
+
+**Rules.** Evidence explains a probe and never overrules it.
+`ktrace.CanProveAbsence` decides whether "not seen" may be used: no event lost,
+no unreadable packet, a regular end, and every hook the claim depends on
+attached.
+
+| Code | Condition | Severity |
+| --- | --- | --- |
+| `KTRACE_LOCAL_DROP` | a packet was dropped here for a reason in `dropHints` | critical |
+| `KTRACE_SYN_NO_REPLY` | SYN sent, no answer, no drop, absence provable | warn |
+| `KTRACE_RST_RECEIVED` | a RST ended the handshake | warn |
+| `KTRACE_TUN_HANDLED` | SYN and SYN-ACK on the same TUN; on a fake-IP it is added to `TCP_ANSWERED_LOCALLY` instead | info |
+| `KTRACE_ROUTE_MISMATCH` | another interface than `ip route get` predicted | warn |
+| `KTRACE_DST_REWRITTEN` | the socket or the packet has another destination than was dialled | info |
+| `KTRACE_UNAVAILABLE` | the trace could not run | info |
+
+The first three drop to info when the probe succeeded anyway or the environment
+proxy works.
+
+**Degradation.** `kernel_trace.status` is `ok`, `partial` or `unavailable`, with a
+`reason_code`. No reason changes the exit code or the other results:
+
+- not Linux, no helper, wrong version, no permission, no BTF, lockdown,
+  container: `unavailable`. The helper checks these before it loads anything,
+  because the errors of a failed load are misleading;
+- a missing hook: `partial`, only the rules that need it are off;
+- a crash or a hang: `partial`, what was seen is shown, absence proves nothing.
+
+**Trust.** The helper may carry file capabilities, so it accepts no filter, object
+or output path, compares the owner of a process with the real user, again inside
+the kernel program, and refuses to print to a terminal. In the other direction,
+netpath-doctor never searches `PATH`, passes no environment on, and as root only
+starts a file that nobody but root can replace.
 
 ---
 
@@ -497,7 +604,9 @@ one-line `Verdict`.
 | http | `HTTP_OK` / `HTTP_AUTH_REQUIRED` / `HTTP_4XX` / `HTTP_5XX` / `HTTP_FAIL` / `HTTP_SKIPPED` / `HTTP_DIRECT_BLOCKED_PROXY_OK` | see §6.5, §6.8 |
 | ws | `WS_OK` / `WS_NOT_OFFERED` / `WS_FAIL` | see §6.6 |
 | sse | `SSE_OK` / `SSE_NOT_OFFERED` / `SSE_FAIL` | see §6.7 |
-| process | `PROC_TRAFFIC_FAKEIP` / `PROC_TRAFFIC_TAILSCALE` / `PROC_SPLIT_PATH` / `PROC_NO_SOCKETS` / `PROC_INSPECT_FAILED` | `--pid` / `--proc` mode |
+| ktrace | `KTRACE_LOCAL_DROP` / `KTRACE_SYN_NO_REPLY` / `KTRACE_RST_RECEIVED` / `KTRACE_TUN_HANDLED` / `KTRACE_ROUTE_MISMATCH` / `KTRACE_DST_REWRITTEN` / `KTRACE_UNAVAILABLE` | only with `--ebpf`, see §7 |
+| process | `PROC_TRAFFIC_FAKEIP` / `PROC_TRAFFIC_TAILSCALE` / `PROC_SPLIT_PATH` / `PROC_NO_SOCKETS` / `PROC_INSPECT_FAILED` | `--pid` / `--proc` mode; with `--watch` the first three also count the connections of the window |
+| process | `PROC_CONN_FAILURES` | with `--watch`: connections that never came up, by destination |
 
 ### Route semantics (`netparse.IsTunnelHijackRoute`)
 
@@ -557,6 +666,9 @@ Verdict
 Process mode (`--pid` / `--proc`) prints only [1]–[4]: there is no target to
 trace, and eleven empty sections would only bury the socket list.
 
+With `--ebpf` a "Kernel Trace (eBPF)" section follows [8] TCP, or [4] in process
+mode; without it the output is unchanged.
+
 Colour: critical=red, warn=yellow, ok=green, dim=grey; disabled automatically
 with `--no-color` or when stdout is not a TTY.
 
@@ -573,8 +685,10 @@ structured field do not.
 
 ## 10. Privacy and safety
 
-- **Read-only throughout**: no config is written, no route changed, no proxy
-  setting touched, no process restarted.
+- **Read-only by default**: no config is written, no route changed, no proxy
+  setting touched, no process restarted. An explicit `--ebpf` temporarily loads
+  observation-only eBPF programs; they never drop, change or redirect traffic
+  and the kernel unloads them when the helper ends (§7).
 - **No secrets printed**: `--json` contains no API key, subscription URL or
   configuration file content; process command lines only carry the `comm` /
   `args` from `ps` (which may include a config *path*, never its content).
@@ -650,11 +764,12 @@ report.
 | Bilingual | catalogue completeness (identical key sets for `en` / `zh`), language resolution precedence, unknown values falling back to English |
 | Collectors | live smoke tests: every method must return within its timeout; `ProcessSockets` must never return another process's sockets |
 | Linux signals | a fake procfs tree for the `fdinfo` scan, plus a live verification that needs no CI workflow change: on GitHub Actions (or with `NETPATH_DOCTOR_LIVE=1`) an unprivileged driver runs a privileged helper through passwordless sudo, which must attribute a TUN held by a known child process with `high` / `proc-fdinfo`; the driver itself then scans a root-owned TUN and must degrade to the heuristic. A real `--redact` report (text and JSON) must not contain the runner's host name, user name or addresses |
+| Kernel trace | protocol, rules, degradation (a fake helper for every reason) and redaction run on any platform; the object is recompiled and compared, its program types and helper functions are checked; the programs themselves are compiled against a fake kernel and driven through the timings that decide attribution — a closed but readable socket, unreadable socket memory, a reader during the publication of an ambiguity, an ambiguity published inside the helper that removes an entry, and a new owner that registers while an entry is being removed (`ebpf/bpf/stub`, run by `go test ./bpf/`); the real programs run in network namespaces on hosted runners and in virtual machines with 6.1 and stable kernels, on amd64 and arm64 (`ebpf/integration`) |
 | Cross-platform | `go build ./...` clean for `GOOS=linux GOARCH=amd64|arm64`, `GOOS=darwin GOARCH=arm64|amd64` and `GOOS=windows`; `go test -race ./...` green |
 
 ---
 
-## 12. Known limitations (v0.1)
+## 12. Known limitations
 
 - raw UDP DNS does A/AAAA only: no TCP fallback (the `TC` bit) and no DNSSEC
   validation

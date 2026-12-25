@@ -107,25 +107,6 @@ func TestProcessSocketsRejectsOwnPIDGracefully(t *testing.T) {
 	}
 }
 
-func TestEBPFStubIsNotAvailable(t *testing.T) {
-	e := NewEBPF()
-	if e == nil {
-		t.Fatal("NewEBPF() returned nil")
-	}
-	if e.Available() {
-		t.Fatal("the v0.1 eBPF stub must report unavailable")
-	}
-	if err := e.Attach(context.Background()); err != ErrEBPFNotImplemented {
-		t.Fatalf("Attach err = %v, want ErrEBPFNotImplemented", err)
-	}
-	if _, err := e.Flows(context.Background(), 1); err != ErrEBPFNotImplemented {
-		t.Fatalf("Flows err = %v, want ErrEBPFNotImplemented", err)
-	}
-	if err := e.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-}
-
 func TestCmdErrorMessage(t *testing.T) {
 	e := &CmdError{Cmd: "route -n get 1.1.1.1", Stderr: "route: not in table\nextra", Err: context.DeadlineExceeded}
 	msg := e.Error()
